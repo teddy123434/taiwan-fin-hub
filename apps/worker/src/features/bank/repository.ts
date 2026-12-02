@@ -9,6 +9,7 @@ import {
 } from "../../db";
 import { and, asc, desc, eq, isNull, lt, ne, sql } from "drizzle-orm";
 import { alias } from "drizzle-orm/sqlite-core";
+import type { BankAccountTransactionsUnavailableReason } from "@taiwan-fin-hub/shared";
 import type { TransactionPageCursor } from "../investments/repository";
 import type { MonthDateRange } from "../../platform/month-range";
 
@@ -163,6 +164,10 @@ export async function listBankAccounts(db: D1Database) {
       maturityDate: account.maturityDate,
       bankCode: account.bankCode,
       accountLast4: account.accountLast4,
+      transactionsUnavailableReason:
+        sql<BankAccountTransactionsUnavailableReason | null>`${account.transactionsUnavailableReason}`.as(
+          "transactionsUnavailableReason",
+        ),
       balance: balance.balance,
       availableBalance: balance.availableBalance,
       paymentDueDate: balance.paymentDueDate,
@@ -293,6 +298,37 @@ export async function listBankTransactionsForRefundMatching(
         sql`${txn.accountId} IN (SELECT value FROM json_each(${JSON.stringify(accountIds)}))`,
         sql`(${bankTransactionDay}) >= ${range.from}`,
         sql`(${bankTransactionDay}) <= ${range.to}`,
+      ),
+    )
+    .all();
+}
+
+/** 取得指定卡片的有效繳款窗口，含可能與入帳重疊的相鄰帳期。 */
+export async function listCreditCardBillsForMatching(
+  db: D1Database,
+  cardIds: string[],
+) {
+  if (cardIds.length === 0) return [];
+  const due = sql`date(substr(${bill.paymentDueDate}, 1, 10))`;
+  const closing = sql`date(substr(${bill.statementClosingDate}, 1, 10))`;
+  const from = sql<string>`CASE WHEN ${due} IS NULL OR ${closing} <= ${due}
+    THEN ${closing} ELSE date(${due}, '-25 days') END`;
+  const to = sql<string>`coalesce(date(${due}, '+7 days'), date(${closing}, '+35 days'))`;
+  return createDrizzle(db)
+    .select({
+      accountId: bill.accountId,
+      currency: bill.currency,
+      statementAmount: bill.statementAmount,
+      paidAmount: bill.paidAmount,
+      from: from.as("payment_from"),
+      to: to.as("payment_to"),
+    })
+    .from(bill)
+    .where(
+      and(
+        sql`${bill.accountId} IN (SELECT value FROM json_each(${JSON.stringify(cardIds)}))`,
+        sql`(${bill.statementAmount} > 0 OR ${bill.paidAmount} > 0)`,
+        sql`${from} <= ${to}`,
       ),
     )
     .all();

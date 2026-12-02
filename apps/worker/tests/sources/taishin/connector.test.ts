@@ -22,7 +22,11 @@ import {
   fxOverview,
 } from "./fixtures/bank-data";
 
-type Request = { path: string; body: Record<string, unknown> | string };
+type Request = {
+  path: string;
+  body: Record<string, unknown> | string;
+  timeoutMs?: number;
+};
 
 describe("台新登入前復原", () => {
   it("驗證碼截圖不可見時最多準備三次，耗盡前不辨識或送出登入", async () => {
@@ -639,6 +643,10 @@ describe("台新必要金融查詢", () => {
     expect(
       data.bankTransactions.find((row) => row.status === "pending")?.amount,
     ).toBe(-252);
+    // 查得到明細的帳戶不標示原因。
+    expect(
+      data.bankAccounts.map((row) => row.transactionsUnavailableReason),
+    ).toEqual([undefined, undefined, undefined, undefined]);
     expect(
       successful.evaluate.mock.calls.some(([, input]) =>
         input.path.endsWith("/qryRealTime"),
@@ -667,13 +675,18 @@ describe("台新必要金融查詢", () => {
       () => {},
       bankNow,
     );
+    // 只有無權限的帳戶標示原因，讓介面與 MCP 說明為何沒有交易明細。
     expect(
-      overviewOnly.bankAccounts.map((row) => [row.accountType, row.currency]),
+      overviewOnly.bankAccounts.map((row) => [
+        row.accountType,
+        row.currency,
+        row.transactionsUnavailableReason,
+      ]),
     ).toEqual([
-      ["savings", "TWD"],
-      ["savings", "USD"],
-      ["savings", "JPY"],
-      ["credit", "TWD"],
+      ["savings", "TWD", "no_permission"],
+      ["savings", "USD", undefined],
+      ["savings", "JPY", undefined],
+      ["credit", "TWD", undefined],
     ]);
     const twdAccountId = overviewOnly.bankAccounts[0]!.sourceId;
     // 總覽只有帳戶餘額，可用餘額保持未知。
@@ -708,7 +721,15 @@ describe("台新必要金融查詢", () => {
     const fxAccounts = fxOverviewOnly.bankAccounts.filter(
       (row) => row.accountType === "savings" && row.currency !== "TWD",
     );
-    expect(fxAccounts.map((row) => row.currency)).toEqual(["USD", "JPY"]);
+    expect(
+      fxAccounts.map((row) => [
+        row.currency,
+        row.transactionsUnavailableReason,
+      ]),
+    ).toEqual([
+      ["USD", "no_permission"],
+      ["JPY", "no_permission"],
+    ]);
     // 總覽 BALANCE 是活存餘額（不含定存的 ALL_BALANCE）。
     expect(
       fxOverviewOnly.bankBalanceSnapshots
@@ -740,13 +761,18 @@ describe("台新必要金融查詢", () => {
       () => {},
       bankNow,
     );
+    // 即時餘額查得到但明細無權限時，同樣標示該幣別只有餘額。
     expect(
-      fxBalanceOnly.bankAccounts.map((row) => [row.accountType, row.currency]),
+      fxBalanceOnly.bankAccounts.map((row) => [
+        row.accountType,
+        row.currency,
+        row.transactionsUnavailableReason,
+      ]),
     ).toEqual([
-      ["savings", "TWD"],
-      ["savings", "USD"],
-      ["savings", "JPY"],
-      ["credit", "TWD"],
+      ["savings", "TWD", undefined],
+      ["savings", "USD", "no_permission"],
+      ["savings", "JPY", "no_permission"],
+      ["credit", "TWD", undefined],
     ]);
     expect(
       fxBalanceOnly.bankTransactions.some((row) => row.currency !== "TWD"),
@@ -771,6 +797,19 @@ describe("台新必要金融查詢", () => {
     expect(safeErrorMessage(otherError)).toContain(
       "rb0800 QueryRealtimeBalance 回傳錯誤：(EBF9999)系統異常",
     );
+  });
+
+  it("帳單查詢使用較長的逾時，其他選擇性查詢維持原逾時（#417）", async () => {
+    const page = responsePage(() => undefined);
+    await fetchTaishinBankData(page.page, () => {}, bankNow);
+    const timeoutOf = (suffix: string) =>
+      page.evaluate.mock.calls
+        .filter(([, input]) => input.path.endsWith(suffix))
+        .map(([, input]) => input.timeoutMs);
+    expect(timeoutOf("/rb0708rwd/init")).not.toHaveLength(0);
+    expect(new Set(timeoutOf("/rb0708rwd/init"))).toEqual(new Set([15_000]));
+    expect(timeoutOf("/rb0708rwd/doXTPA")).toEqual([4_000]);
+    expect(timeoutOf("/rb0760/getCardOverviewData")).toEqual([4_000]);
   });
 
   it("即時消費忙碌重試耗盡時整次失敗，不能以空清單成功", async () => {

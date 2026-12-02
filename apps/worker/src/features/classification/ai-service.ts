@@ -9,7 +9,7 @@ import { getBankRange } from "../bank/service";
 import { getInvoicesRange } from "../invoices/service";
 import { listInvoiceItems } from "../invoices/repository";
 import { listInvoiceTransactionPreferences } from "../activity/repository";
-import { getClassificationCategories } from "./service";
+import { getClassificationCategories, isAiClassifiable } from "./service";
 import {
   AI_CLASSIFICATION_MODEL,
   aiClassificationInputHash,
@@ -267,14 +267,15 @@ async function classifyMonth(
   const range = { from: `${month}-01`, to: `${shiftMonth(month, 1)}-01` };
   const bank = await getBankRange(env.DB, range);
   const transactions = deduplicateBankTransactions(bank.transactions);
-  // Only what every deterministic step left unclassified. An AI answer is
-  // never revisited until the user clears the results; an undetermined one
-  // is retried when its input (for example a late invoice) changes.
+  // What every deterministic step left unclassified, or only a spending
+  // keyword system rule caught. An AI answer is never revisited until the
+  // user clears the results; an undetermined one is retried when its input
+  // (for example a late invoice) changes.
   // Pending rows are included so they show a category before posting; one
   // already linked to another row is hidden by getBankRange, and its posted
   // row is classified on its own merchant name.
-  const candidates = transactions.filter(
-    (transaction) => transaction.classification?.source === "fallback",
+  const candidates = transactions.filter((transaction) =>
+    isAiClassifiable(transaction.classification),
   );
   if (candidates.length === 0) return result;
 
@@ -375,12 +376,17 @@ async function classifyMonth(
           message: error instanceof Error ? error.message : String(error),
         }),
       );
-      answer = { categoryId: null, probability: 0 };
+      answer = {
+        categoryId: null,
+        probability: 0,
+        excludedFromCalculation: false,
+      };
     }
     const saved = await upsertAiClassification(env.DB, scanId, {
       transactionId: id,
       categoryId: answer.categoryId,
       probability: answer.probability,
+      excludedFromCalculation: answer.excludedFromCalculation,
       inputHash: hash,
       model: AI_CLASSIFICATION_MODEL,
     });

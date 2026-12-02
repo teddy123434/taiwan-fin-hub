@@ -22,7 +22,32 @@ export type ClassifiedTransaction = {
   counterparty?: string | null;
   sourceId: string;
   amount?: number;
+  accountType?: string | null;
 };
+
+/**
+ * Spending keyword rules an AI answer may replace. Rules that move money or
+ * exclude it from calculation, and every user rule, always stay.
+ */
+const AI_REPLACEABLE_SYSTEM_RULE_IDS = new Set([
+  "system:bank:convenience-store",
+  "system:bank:shopping-keywords",
+  "system:bank:food-keywords",
+  "system:bank:food-delivery",
+  "system:shared:transport-keywords",
+  "system:bank:software-keywords",
+]);
+
+/** Whether AI classifies this transaction, and its answer is applied. */
+export function isAiClassifiable(
+  classification: Pick<ClassificationResult, "source" | "ruleId"> | undefined,
+) {
+  return (
+    classification?.source === "fallback" ||
+    (classification?.source === "system_rule" &&
+      AI_REPLACEABLE_SYSTEM_RULE_IDS.has(classification.ruleId ?? ""))
+  );
+}
 
 export function matchesClassificationRule(
   rule: { field: string; operator: string; pattern: string },
@@ -126,6 +151,25 @@ export function classifyTransactions(
           Number.isFinite(transaction.amount) &&
           transaction.amount > 0
         )
+      )
+        continue;
+      if (
+        rule.id === "system:bank:creditcard-payment" &&
+        (transaction.accountType === "credit" ||
+          transaction.accountType === "loan" ||
+          transaction.accountType === "time_deposit" ||
+          transaction.accountType === "stored_value" ||
+          (typeof transaction.amount === "number" &&
+            Number.isFinite(transaction.amount) &&
+            transaction.amount >= 0))
+      )
+        continue;
+      if (
+        rule.id === "system:bank:card-payment-received" &&
+        ((transaction.accountType && transaction.accountType !== "credit") ||
+          (typeof transaction.amount === "number" &&
+            Number.isFinite(transaction.amount) &&
+            transaction.amount <= 0))
       )
         continue;
       if (!matchesClassificationRule(rule, transaction)) continue;

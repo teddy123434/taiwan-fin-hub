@@ -112,6 +112,7 @@ Schema 需要涵蓋同步期間會持久化的 secret state，否則 Zod parse �
   - 第一銀行、玉山以卡片帳戶區分，不需這兩個欄位；國泰、新光的交易資料沒有卡號，未填。
 - 支出與負債為負，退款與入帳為正。
 - `raw` 只能保留遮罩或白名單資料，主要功能不得依賴 raw shape。
+- 存款帳戶因銀行明確回覆無查詢權限而只同步餘額時，設定 `BankAccount.transactionsUnavailableReason = "no_permission"`；查詢失敗或回應不完整時不得以此代替錯誤。每次同步都會覆寫，查得到明細時保持 `undefined`，讓權限恢復後自動清除。
 - 信用卡／貸款帳戶的 `autopayAccount` 回報銀行頁面揭露的自動扣繳帳戶：只能放銀行代碼、末四碼，以及能以完整帳號算出的自家存款 sourceId，不得放入完整帳號。頁面明確顯示未設定時填 `null`；該頁未取得或解析失敗時保持 `undefined`，讓既有資料保留。對應與手動覆寫規則見後端文件「信用卡與貸款扣款帳戶」。
 - 一般 connector 的資料必須經 `record-mapper.ts` 與 staged persistence；durable-run
   connector 可直接以其 run item table 作為 staging source。資料 promotion 與 cursor
@@ -336,9 +337,10 @@ npm run build
 #### 存款與無卡
 
 - 先在同一登入工作階段取得存款，再查信用卡。信用卡端點的 `error` 字串或 `error.message` 明確回覆無卡時，以 `hasCreditCard: false` 略過信用卡，仍回傳存款。存款只接受成功回應中的完整空清單為沒有存款。
-- **沒有交易權限（`EBF0015`）**：網銀無法查詢某些帳戶的即時餘額，例如證券交割戶，或只有查詢權限的網銀會員。
-  - 臺幣：`web1/rb0101/query` 回 `RESULT = ERROR` 與 `(EBF0015)無交易權限` 時，改用 `web1/rb0100/query` 清單中同一帳戶的 `balance`，可用餘額保持未知，不查明細，記錄 `taishin_deposit_overview_balance_used`。
+- **沒有交易權限（`EBF0015`）**：網銀無法查詢某些帳戶的即時餘額，例如證券交割戶，或網銀會員權限沒有臺幣帳戶查詢功能（網銀「查詢交易明細」頁面同樣顯示會員權限無法執行）。
+  - 臺幣：`web1/rb0101/query` 回 `RESULT = ERROR` 與 `(EBF0015)無交易權限` 時，改用 `web1/rb0100/query` 清單中同一帳戶的 `balance`，可用餘額保持未知，不查明細，記錄 `taishin_deposit_overview_balance_used`。這類帳戶的明細 `web1/rb0102/query` 實測回空清單而不是錯誤，無法與期間內沒有交易區分，因此不改成照查。
   - 外幣：即時餘額 `getRB08000100QueryRealtimeBalance` 回 EBF0015 時，改用 `getRB08000100Data` 同幣別的 `BALANCE`（活存，不含定存的 `ALL_BALANCE`），不查明細，記錄 `taishin_fx_overview_balance_used`；明細 `getRB08020100ForeignTranDetail` 回 EBF0015 時保留即時餘額，只略過該幣別明細，記錄 `taishin_fx_detail_no_permission_skipped`。`RESULT`／`ERRORMSG` 與 `error` 兩種外層格式都接受。
+  - 以上三種情況都把該帳戶的 `transactionsUnavailableReason` 設為 `no_permission`，資產頁與 MCP 據此說明只同步餘額的原因。
   - 其他錯誤仍使同步失敗。
 - 同步錯誤會遮罩 24 字元以上的 token，因此錯誤訊息以「程式代號 動作」標示端點（例如 `rb0800 QueryRealtimeBalance`），避免長端點名稱被遮成 `[redacted]`。
 
@@ -384,6 +386,7 @@ npm run build
 
 - **即時消費**：每次同步取得銀行當下的完整授權清單 `web4/rb0708rwd/queryRealTime`（官方總覽的 `qryRealTime` 只是最近消費摘要），在摘要與當期帳單初始化後查詢 `value.fmtRealTxListMap`。列 `[3]` 是新臺幣消費金額，`[5]` 須精確等於 `成功`；拒絕、取消或 `未成功` 不計入。店名顯示採 `[6]`，v2 identity 保留 `[2]`，補時間不換 ID。
 - **未出帳**：同步 `web4/rb0708rwd/qryUnposted` 的 `value.unpostedTx`，連結授權離開清單後到正式出帳之間的交易。幣別分組以 `001TWD`、`USD` 等 key 與列 `[7]` 核對；`[0]` 為消費日、`[1]` 為入帳起息日、`[2]` 為明細、`[3]` 為約定幣別金額。未出帳與帳單重疊時按 identity 的序號去重，同日同額多筆仍保留。
+- **帳單逾時**：摘要 `doXTPA` 與繳款總覽 `getCardOverviewData` 逾時 4 秒；帳單 `web4/rb0708rwd/init` 要組出整期明細，逾時 15 秒。帳單在 4 秒被中斷時，銀行端仍在處理，接著的即時消費會回「系統忙碌中」，而且本期帳單失敗會跳過歷史帳單，信用卡就沒有帳單、結帳日與目前欠款。
 - **錯誤處理**：完整空清單或明確 `(CRXTIKE004)無消費資料` 可成功。即時消費忙碌或暫時性網路錯誤最多重試三次；缺少必要清單、未知格式或未出帳幣別錯誤不可被可選帳單的降級吞掉。必要查詢途中 session 失效時，沿用一次重新登入，重抓整份存款與信用卡資料後才寫入。
 - **配對**：`authorizations.ts` 以共用配對連結歷史未配對授權與本次正式交易（同帳戶、同卡末四碼、同消費日、同幣別同額同方向）。授權摘要可能是類別或公司名，正式入帳是分店名，因此不要求店名相同。同日配對後才套用共用的跨日規則；卡片或消費日不明、跨幣別都不配對；來源消失不代表取消。不同 ID 時保留原待入帳列並由共用規則隱藏；舊版借用授權店名 ID 的已入帳紀錄，只在唯一對應時重用原 ID。
 - 存款、配對、帳戶關聯與 cursor finalize 受同一個憑證版本保護；查詢或 promotion 失敗時不更新金融資料與 cursor。
@@ -716,7 +719,7 @@ Email 驗證與部署環境的同步尚未驗證。網銀的「信任此瀏覽�
 
 #### 保存的狀態
 
-帳密、`webState` 與短效 Browser reference 位於 `encrypted_config`；帳密變更時清除 `webState` 與 pending reference。Cookie 只保存官方 origin 與父網域下已確認的應用 cookie；storage 只保存新理財網的 token、帳戶、身分欄位，以及 `TWCACertIdxRef` 引用的 TWCA 憑證項目，各 origin 分開保存，不複製整份 profile。公開設定只回傳各平台是否完成與等待期限。
+帳密、`webState` 與短效 Browser reference 位於 `encrypted_config`；帳密變更時清除 `webState` 與 pending reference。Cookie 只保存官方 origin 與父網域下已確認的應用 cookie；storage 只保存新理財網的 token、帳戶、身分欄位，以及 `TWCACertIdxRef` 引用的 TWCA 憑證項目，各 origin 分開保存，不複製整份 profile。已存成 `authenticated: false` 的平台在重新連線時只還原憑證與 cookie，不還原過期的 token、帳戶與身分欄位，避免登入頁先把舊 token 判讀成已登入、再切回登入表單而打斷填寫。公開設定只回傳各平台是否完成與等待期限。
 
 #### 同步時自動重新登入
 

@@ -6,6 +6,8 @@
 export const AI_CLASSIFICATION_MODEL = "@cf/cloudflare/clef-flash";
 /** Below this top probability the transaction stays unclassified. */
 export const AI_CLASSIFICATION_MIN_PROBABILITY = 0.35;
+/** High-confidence threshold before AI may mark a deposit outflow as a card payment. */
+export const AI_CARD_PAYMENT_MIN_PROBABILITY = 0.9;
 
 /**
  * Definitions the model classifies against. They are the single source of
@@ -17,14 +19,15 @@ export const SYSTEM_CATEGORY_DESCRIPTIONS: Record<string, string> = {
     "自己名下帳戶之間的資金移動，例如信用卡繳款、電子支付儲值與提領、換匯",
   food: "食物與飲料，含餐廳、小吃、飲料、咖啡與外送；超商與超市消費歸購物",
   transport:
-    "大眾運輸、計程車與叫車、加油、停車、過路費、交通卡儲值、機票與租車",
+    "大眾運輸、計程車與叫車、加油、停車場（如城市車旅）、過路費、交通卡儲值、機票與租車",
   shopping:
     "商品購買，含日用品、服飾、3C、家具、網購，以及超商、超市與量販店（不論購買品項）",
   housing: "房租、房貸、管理費，以及旅館、民宿等住宿",
   health: "醫院、診所、藥局與健康檢查",
   education: "課程、學費、書籍與電子書",
-  entertainment: "影音串流、遊戲、電影、展覽、門票、旅遊行程與體驗",
-  investment: "股票、基金、證券交割、股息與投資相關款項",
+  entertainment:
+    "影音串流（如 Netflix、Spotify）、遊戲、電影、展覽、門票、旅遊行程與體驗",
+  investment: "股票、基金、證券交割、新股申購預扣與退還、股息與投資相關款項",
   fee: "銀行手續費、跨行或跨境手續費、信用卡年費與利息支出",
   insurance: "保險費",
   tax: "所得稅、牌照稅、地價稅、房屋稅與罰單",
@@ -51,6 +54,16 @@ const INCOME_CHOICES = new Set([
 const INSTRUCTIONS =
   "這是一筆台灣個人金融帳戶的交易。依錢的用途判斷最適合的分類，不看付款管道；交易摘要看不出用途時，以電子發票的賣方與品項為準。";
 
+const CARD_PAYMENT_INSTRUCTIONS =
+  "判斷這筆存款帳戶支出是否為繳納信用卡帳單或信用卡自動扣繳（不含轉帳給他人、房租、貸款、儲值、提款、年費、手續費或一般商家消費）。";
+
+const NON_DEPOSIT_ACCOUNT_TYPES = new Set([
+  "credit",
+  "loan",
+  "time_deposit",
+  "stored_value",
+]);
+
 export type AiCategory = { id: string; label: string; isSystem: boolean };
 
 export type AiClassificationInput = {
@@ -66,7 +79,16 @@ export type AiClassificationInput = {
 export type AiClassificationAnswer = {
   categoryId: string | null;
   probability: number;
+  excludedFromCalculation: boolean;
 };
+
+export function isDepositOutflowForAi(
+  input: Pick<AiClassificationInput, "accountType" | "amount">,
+) {
+  return (
+    input.amount < 0 && !NON_DEPOSIT_ACCOUNT_TYPES.has(input.accountType ?? "")
+  );
+}
 
 const ACCOUNT_TYPE_LABELS: Record<string, string> = {
   credit: "信用卡",
@@ -131,16 +153,35 @@ export function buildAiClassificationRequest(
       賣方: input.invoice.sellerName ?? undefined,
       品項: input.invoice.items,
     };
+  type ClefChoiceQuestion = {
+    type: "choice";
+    instructions: string;
+    criteria: Record<string, string>;
+  };
+  const questions: {
+    category: ClefChoiceQuestion;
+    card_payment?: ClefChoiceQuestion;
+  } = {
+    category: {
+      type: "choice",
+      instructions: INSTRUCTIONS,
+      criteria: aiCategoryChoices(categories, input.amount),
+    },
+  };
+  if (isDepositOutflowForAi(input)) {
+    questions.card_payment = {
+      type: "choice",
+      instructions: CARD_PAYMENT_INSTRUCTIONS,
+      criteria: {
+        yes: "明確是信用卡帳單繳款或信用卡自動扣繳",
+        no: "不是信用卡繳款，或無法確定",
+      },
+    };
+  }
   return {
     model: "clef-flash",
     state,
-    questions: {
-      category: {
-        type: "choice",
-        instructions: INSTRUCTIONS,
-        criteria: aiCategoryChoices(categories, input.amount),
-      },
-    },
+    questions,
   };
 }
 
@@ -150,15 +191,19 @@ export function readAiClassificationAnswer(
   response: unknown,
   offeredCategoryIds: Iterable<string>,
 ): AiClassificationAnswer {
-  const probabilities = (
+  const answers = (
     response as {
-      answers?: { category?: { probabilities?: Record<string, unknown> } };
+      answers?: {
+        category?: { probabilities?: Record<string, unknown> };
+        card_payment?: { probabilities?: Record<string, unknown> };
+      };
     }
-  )?.answers?.category?.probabilities;
+  )?.answers;
+  const probabilities = answers?.category?.probabilities;
   if (!probabilities || typeof probabilities !== "object")
     throw new AiClassificationResponseError("Clef response has no category.");
   const offered = new Set(offeredCategoryIds);
-  let best: AiClassificationAnswer = { categoryId: null, probability: 0 };
+  let best = { categoryId: null as string | null, probability: 0 };
   for (const [categoryId, value] of Object.entries(probabilities)) {
     if (
       offered.has(categoryId) &&
@@ -167,9 +212,24 @@ export function readAiClassificationAnswer(
     )
       best = { categoryId, probability: value };
   }
+  const cardPaymentYes = answers?.card_payment?.probabilities?.yes;
+  const isHighConfidenceCardPayment =
+    typeof cardPaymentYes === "number" &&
+    cardPaymentYes >= AI_CARD_PAYMENT_MIN_PROBABILITY;
+  if (isHighConfidenceCardPayment) {
+    return {
+      categoryId: offered.has("transfer") ? "transfer" : best.categoryId,
+      probability: Math.max(best.probability, cardPaymentYes),
+      excludedFromCalculation: true,
+    };
+  }
   return best.probability >= AI_CLASSIFICATION_MIN_PROBABILITY
-    ? best
-    : { categoryId: null, probability: best.probability };
+    ? { ...best, excludedFromCalculation: false }
+    : {
+        categoryId: null,
+        probability: best.probability,
+        excludedFromCalculation: false,
+      };
 }
 
 /** Stable digest of everything sent to the model, to skip unchanged input. */
@@ -186,6 +246,7 @@ export async function aiClassificationInputHash(input: AiClassificationInput) {
         input.counterparty,
         input.invoice?.sellerName ?? null,
         input.invoice?.items ?? null,
+        isDepositOutflowForAi(input) ? "card_payment_v1" : null,
       ]),
     ),
   );

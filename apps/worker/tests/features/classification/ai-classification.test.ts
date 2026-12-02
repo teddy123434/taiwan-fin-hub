@@ -12,13 +12,26 @@ import {
 
 type ClefRequest = {
   state: { 交易摘要?: string; 對應電子發票?: { 品項: string[] } };
-  questions: { category: { criteria: Record<string, string> } };
+  questions: {
+    category: { criteria: Record<string, string> };
+    card_payment?: { criteria: Record<string, string> };
+  };
 };
 
 const now = new Date("2026-10-18T02:00:00.000Z");
 
-function clefAnswer(probabilities: Record<string, number>) {
-  return { answers: { category: { type: "choice", probabilities } } };
+function clefAnswer(
+  probabilities: Record<string, number>,
+  cardPayment?: Record<string, number>,
+) {
+  return {
+    answers: {
+      category: { type: "choice", probabilities },
+      ...(cardPayment
+        ? { card_payment: { type: "choice", probabilities: cardPayment } }
+        : {}),
+    },
+  };
 }
 
 describe("AI 自動分類（隔離 D1、假 Workers AI）", () => {
@@ -62,8 +75,12 @@ describe("AI 自動分類（隔離 D1、假 Workers AI）", () => {
         ["bistro", "2026-10-05", -500, "範例小館"],
         ["wallet", "2026-10-06", -120, "LINEPAY*範例商行"],
         ["unknown", "2026-08-10", -300, "XQZ-0001"],
-        // Caught by the system convenience-store rule; never sent to AI.
+        // Spending keyword system rules are sent to AI; an AI answer replaces
+        // the rule, an undetermined one keeps it.
         ["store", "2026-10-07", -60, "範例超市"],
+        ["parking", "2026-10-07", -40, "城市車旅範例超市"],
+        // Other system rules stay and are never sent.
+        ["fee", "2026-10-09", -30, "國外交易手續費"],
         ["manual", "2026-10-08", -800, "範例工作室"],
       ].map(([id, day, amount, description]) =>
         db
@@ -132,17 +149,32 @@ describe("AI 自動分類（隔離 D1、假 Workers AI）", () => {
     requests.length = 0;
   });
 
-  it("回補只送出規則無法判斷的活動，附上配對發票品項，低機率維持未分類", async () => {
+  it("回補送出規則無法判斷與消費類系統規則的活動，附上配對發票品項，低機率維持原分類", async () => {
+    const uncertain = clefAnswer({
+      shopping: 0.3,
+      food: 0.25,
+      fee: 0.25,
+      transport: 0.2,
+    });
     answer = (request) =>
-      request.state.交易摘要 === "XQZ-0001"
-        ? clefAnswer({ shopping: 0.3, food: 0.25, fee: 0.25, transport: 0.2 })
-        : clefAnswer({ food: 0.8, shopping: 0.2 });
+      request.state.交易摘要 === "XQZ-0001" ||
+      request.state.交易摘要 === "範例超市"
+        ? uncertain
+        : request.state.交易摘要 === "城市車旅範例超市"
+          ? clefAnswer({ transport: 0.9, shopping: 0.1 })
+          : clefAnswer({ food: 0.8, shopping: 0.2 });
     await startAiClassificationBackfill(env(), now);
     expect(await runScan()).toBe("done");
 
     expect(
       requests.map((request) => request.state.交易摘要 ?? "").sort(),
-    ).toEqual(["LINEPAY*範例商行", "XQZ-0001", "範例小館"]);
+    ).toEqual([
+      "LINEPAY*範例商行",
+      "XQZ-0001",
+      "城市車旅範例超市",
+      "範例小館",
+      "範例超市",
+    ]);
     const walletRequest = requests.find(
       (request) => request.state.交易摘要 === "LINEPAY*範例商行",
     );
@@ -170,14 +202,16 @@ describe("AI 自動分類（隔離 D1、假 Workers AI）", () => {
       wallet: ["food", "ai"],
       unknown: ["other", "fallback"],
       store: ["shopping", "system_rule"],
+      parking: ["transport", "ai"],
+      fee: ["fee", "system_rule"],
       manual: ["education", "override"],
       "new-bakery": ["food", "ai"],
       "pending-donut": ["food", "ai"],
     });
     expect((await getAiClassificationStatus(db)).backfill).toMatchObject({
       status: "completed",
-      classifiedCount: 2,
-      undeterminedCount: 1,
+      classifiedCount: 3,
+      undeterminedCount: 2,
     });
 
     // Unchanged input is not sent again.
@@ -239,6 +273,78 @@ describe("AI 自動分類（隔離 D1、假 Workers AI）", () => {
         )
         .first("category_id"),
     ).toBe("food");
+  });
+
+  it("存款負數交易附帶 card_payment 判斷，僅高信心時歸為轉帳並排除計算，低信心轉帳維持計入", async () => {
+    const syncedAt = "2026-10-18T05:00:00.000Z";
+    await db.batch([
+      db
+        .prepare(
+          `INSERT INTO bank_accounts (id, connector_id, source_id, account_type, currency, created_at, updated_at)
+           VALUES ('sav-1', 'esun', 'sav-1', 'savings', 'TWD', ?, ?)`,
+        )
+        .bind(syncedAt, syncedAt),
+      db
+        .prepare(
+          `INSERT INTO bank_transactions (id, connector_id, account_id, source_id, posted_date, amount, currency, description, counterparty, created_at, updated_at)
+           VALUES
+             ('ai-card-pay', 'esun', 'sav-1', 'ai-card-pay', '2026-10-18', -4200, 'TWD', 'ACH-CC-BILL-889', 'ACH-CC-BILL-889', ?, ?),
+             ('ai-friend-xfer', 'esun', 'sav-1', 'ai-friend-xfer', '2026-10-18', -1500, 'TWD', '行動銀行給友人', '行動銀行給友人', ?, ?),
+             ('ai-card-pay-included', 'esun', 'sav-1', 'ai-card-pay-included', '2026-10-18', -3100, 'TWD', 'ACH-CC-BILL-990', 'ACH-CC-BILL-990', ?, ?)`,
+        )
+        .bind(syncedAt, syncedAt, syncedAt, syncedAt, syncedAt, syncedAt),
+      db
+        .prepare(
+          `INSERT INTO bank_transaction_preferences (transaction_id, excluded_from_calculation, created_at, updated_at)
+           VALUES ('ai-card-pay-included', 0, ?, ?)`,
+        )
+        .bind(syncedAt, syncedAt),
+    ]);
+
+    requests.length = 0;
+    answer = (request) => {
+      if (request.state.交易摘要?.startsWith("ACH-CC-BILL")) {
+        return clefAnswer(
+          { transfer: 0.85, other: 0.15 },
+          { yes: 0.95, no: 0.05 },
+        );
+      }
+      return clefAnswer(
+        { transfer: 0.88, shopping: 0.12 },
+        { yes: 0.2, no: 0.8 },
+      );
+    };
+    await startAiClassificationBackfill(env(), now);
+    expect(await runScan()).toBe("done");
+
+    const cardPayReq = requests.find(
+      (req) => req.state.交易摘要 === "ACH-CC-BILL-889",
+    );
+    expect(cardPayReq?.questions.card_payment).toBeDefined();
+
+    const { transactions } = await getBankRange(db, {
+      from: "2026-10-01",
+      to: "2026-11-01",
+    });
+    const byId = new Map(transactions.map((tx) => [tx.id, tx]));
+
+    expect(byId.get("ai-card-pay")).toMatchObject({
+      excludedFromCalculation: true,
+      classification: {
+        categoryId: "transfer",
+        source: "ai",
+        excludedFromCalculation: true,
+      },
+    });
+    expect(byId.get("ai-friend-xfer")).toMatchObject({
+      excludedFromCalculation: false,
+      classification: { categoryId: "transfer", source: "ai" },
+    });
+    // 使用者明確設為計入時，覆蓋 AI 排除。
+    expect(byId.get("ai-card-pay-included")).toMatchObject({
+      excludedFromCalculation: false,
+      classification: { categoryId: "transfer", source: "ai" },
+    });
   });
 
   it("Workers AI 每日免費額度用完時暫停到 UTC 隔日，不寫入結果", async () => {
