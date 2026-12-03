@@ -345,7 +345,7 @@ Managed OAuth 設定與客戶端連線步驟見 [AI 助理連線指南](006-mcp.
 2. 年費減免沖銷（`auto_offset`）、跨帳戶轉帳配對與信用卡繳款配對（`auto_transfer`），皆排除計算。
 3. 系統規則。
 4. 退費配對：未分類或只有 AI 結果的退費，沿用原消費的分類（`auto_refund`）。
-5. AI 分類，補上前面都判斷為未分類（`fallback`）的交易，並取代消費類系統規則（購物、超商與量販、餐飲、外送、交通、軟體，清單為 `classification/service.ts` 的 `AI_REPLACEABLE_SYSTEM_RULE_IDS`）的結果；其他系統規則不受影響，AI 無法判斷時維持規則分類。存款負數交易若同時通過高信心信用卡繳款判斷，會歸為轉帳並排除計算。
+5. AI 分類，補上前面都判斷為未分類（`fallback`）的交易，並取代系統規則的結果（`classification/service.ts` 的 `isAiClassifiable`）；會排除計算的系統規則（信用卡繳款、卡端繳款入帳、證券交割與申購）不受影響，AI 無法判斷時維持規則分類。存款負數交易若同時通過高信心信用卡繳款判斷，會歸為轉帳並排除計算。
 6. 未分類。
 
 ### 跨帳戶互轉配對
@@ -369,6 +369,8 @@ Managed OAuth 設定與客戶端連線步驟見 [AI 助理連線指南](006-mcp.
 ### 系統分類與規則
 
 系統分類與規則由 migration 維護，`seeds/demo.sql` 需同步。系統規則只收錄適用多數使用者與銀行的摘要模式；只在單一帳戶看到的格式，交給使用者規則或手動分類。
+
+規則的「任何文字」（`any_text`）只比對摘要與交易對象，不比對常含雜湊的來源 ID，避免 `fee` 這類短關鍵字誤中；要比對來源 ID 須使用 `source_id` 欄位。英文短關鍵字也要避免夾在其他英文字中命中，例如投資規則的 `etf` 前後不得接英文字母（`NETFLIX` 不算，`台灣50ETF` 算）。
 
 | 摘要模式                     | 分類                                                                                                                                             |
 | ---------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------ |
@@ -400,9 +402,9 @@ Managed OAuth 設定與客戶端連線步驟見 [AI 助理連線指南](006-mcp.
 
 使用者可在「設定 → 分類」啟用，預設停用。程式位於 `features/classification`：`ai-classifier.ts` 組成 Workers AI Clef（`@cf/cloudflare/clef-flash`）請求並解讀回答，`ai-service.ts` 負責設定、掃描與每日用量，`ai-repository.ts` 存取 `ai_classification_settings` 與 `ai_classifications`。
 
-- **套用**：補上未分類的交易，並取代消費類系統規則的結果，優先順序見[分類順序](#分類順序)。停用後不再分類新的活動，已保存的結果繼續套用，直到使用者清除；清除後回到規則分類或未分類。
+- **套用**：補上未分類的交易，並取代不排除計算的系統規則結果，優先順序見[分類順序](#分類順序)。停用後不再分類新的活動，已保存的結果繼續套用，直到使用者清除；清除後回到規則分類或未分類。
 - **送出內容**：日期、帳戶類型、方向、金額、幣別、摘要、交易對象，以及配對發票的賣方與品項。選項是系統分類（定義在 `SYSTEM_CATEGORY_DESCRIPTIONS`）與自訂分類名稱；支出不提供只用於收入的系統分類，入帳只提供收入、轉帳、投資類系統分類與自訂分類。回答只採用請求提供的選項，最高機率低於 0.35 時保存為無法判斷（`category_id` 為 NULL）。對存款帳戶負數交易額外附帶 `card_payment` 二元判斷，僅在機率達 0.90 以上時寫入 `excluded_from_calculation = 1` 並歸為轉帳；一般 AI 判斷的轉帳不自動排除，且使用者手動設為計入永遠優先。
-- **掃描對象**：目前未分類或只由消費類系統規則分類、且有文字可判斷的交易，依月份由新到舊以 `getBankRange` 讀取，與活動頁相同地去重並配對發票。待入帳交易也會分類；已配對而隱藏的待入帳紀錄不送出。入帳紀錄不繼承授權的 AI 結果，依自己的商店名稱另行判斷，因此一筆刷卡約使用 2 次呼叫。
+- **掃描對象**：目前未分類或由不排除計算的系統規則分類、且有文字可判斷的交易，依月份由新到舊以 `getBankRange` 讀取，與活動頁相同地去重並配對發票。待入帳交易也會分類；已配對而隱藏的待入帳紀錄不送出。入帳紀錄不繼承授權的 AI 結果，依自己的商店名稱另行判斷，因此一筆刷卡約使用 2 次呼叫。
 - **重新判斷**：已由 AI 分類的交易不重判，使用者清除結果後回補才會重新分類。無法判斷的交易只在送出內容的雜湊改變時（例如晚到的發票）重試。
 - **近期掃描**：啟用時只記錄 `enabled_at` 與當下的資料浮水印，不立即掃描。之後每次 Cron 比對交易、發票與發票配對的最新 `updated_at`，有變化才掃描含當月的最近 3 個月，只處理 `created_at` 不早於 `enabled_at` 的交易，以及回補時判斷為無法判斷者。
 - **回補**：只由使用者啟動，從當月處理到最早的交易月份，不受 `enabled_at` 限制。同一時間只有一個掃描。
@@ -520,20 +522,20 @@ sequenceDiagram
 
 `features/sync` 的主要檔案：
 
-| 檔案                                                            | 責任                                                                                                                                                                              |
-| --------------------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `route.ts`                                                      | 手動同步與 challenge API。依 registry 的 `manualSyncConnectorIds` 迴圈註冊 `POST /connectors/:id/sync`，以來源宣告的 `syncBody` 驗證接續參數；電子發票與集保保留各自的 Queue 路由 |
-| `registry.ts`                                                   | 從 catalog 驗證 scope，dispatch 各來源的 sync 與 challenge handler。電子發票與集保標記 `dedicatedSyncRoute`，拒絕單次同步                                                         |
-| `manual-sync.ts`、`manual-run-repository.ts`                    | 一般手動同步的鎖、狀態更新與報告修復；背景手動同步的排入、執行與 run 狀態轉換                                                                                                     |
-| `error-response.ts`、`errors.ts`                                | 同步錯誤轉為 status、錯誤代碼、脫敏訊息與 `Retry-After`，HTTP 回應與背景 run 結果共用；使用者操作判定與 log 脫敏                                                                  |
-| `config.ts`、`connector-state.ts`、`connector-repository.ts`    | 讀取並加密設定，區分公開偏好、敏感 session 與安全 cursor；設定版本 guard 與跨來源帳戶關聯                                                                                         |
-| `lock.ts`、`execution.ts`、`run-state.ts`                       | Lease 與 heartbeat、同步期限、失鎖取消與 D1 owner guard，以及 durable run 的停滯與重試狀態                                                                                        |
-| `record-mapper.ts`、`persistence.ts`                            | 把 `SyncResult` 轉成 write record，經 staging table 與 D1 batch 寫入正式資料表                                                                                                    |
-| `card-authorization-matching.ts`、`card-authorization-write.ts` | 信用卡授權與入帳明細的共用配對、配對保存與使用者設定移轉                                                                                                                          |
-| `transaction-merge.ts`、`card-reconciliation.ts`                | 舊交易合併與單卡摘要帳戶修復，保留使用者偏好、分類與發票關聯                                                                                                                      |
-| `crypto-holdings-write.ts`                                      | 交易所當天完整持倉快照：設定版本 guard、刪除同 connector 當天持倉、寫入新列與淨資產歷史在同一 batch                                                                               |
-| `scheduling/`                                                   | 排程設定 API、到期工作選取、Queue producer／consumer、預設排程批次與停滯恢復                                                                                                      |
-| `reports/`                                                      | 金融快照、報告查詢與修復、活動變化擷取與明細                                                                                                                                      |
+| 檔案                                                                                      | 責任                                                                                                                                                                              |
+| ----------------------------------------------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `route.ts`                                                                                | 手動同步與 challenge API。依 registry 的 `manualSyncConnectorIds` 迴圈註冊 `POST /connectors/:id/sync`，以來源宣告的 `syncBody` 驗證接續參數；電子發票與集保保留各自的 Queue 路由 |
+| `registry.ts`                                                                             | 從 catalog 驗證 scope，dispatch 各來源的 sync 與 challenge handler。電子發票與集保標記 `dedicatedSyncRoute`，拒絕單次同步                                                         |
+| `manual-sync.ts`、`manual-run-repository.ts`                                              | 一般手動同步的鎖、狀態更新與報告修復；背景手動同步的排入、執行與 run 狀態轉換                                                                                                     |
+| `error-response.ts`、`errors.ts`                                                          | 同步錯誤轉為 status、錯誤代碼、脫敏訊息與 `Retry-After`，HTTP 回應與背景 run 結果共用；使用者操作判定與 log 脫敏                                                                  |
+| `config.ts`、`connector-state.ts`、`connector-repository.ts`                              | 讀取並加密設定，區分公開偏好、敏感 session 與安全 cursor；設定版本 guard 與跨來源帳戶關聯                                                                                         |
+| `lock.ts`、`execution.ts`、`run-state.ts`                                                 | Lease 與 heartbeat、同步期限、失鎖取消與 D1 owner guard，以及 durable run 的停滯與重試狀態                                                                                        |
+| `record-mapper.ts`、`persistence.ts`                                                      | 把 `SyncResult` 轉成 write record，經 staging table 與 D1 batch 寫入正式資料表                                                                                                    |
+| `card-authorization-matching.ts`、`card-authorization-write.ts`、`card-unbilled-write.ts` | 信用卡即時授權與入帳明細的共用配對、配對保存與使用者設定移轉；以及未出帳已請款明細（`posted`）結帳合併至帳單列                                                                    |
+| `transaction-merge.ts`、`card-reconciliation.ts`                                          | 舊交易合併與單卡摘要帳戶修復，保留使用者偏好、分類與發票關聯                                                                                                                      |
+| `crypto-holdings-write.ts`                                                                | 交易所當天完整持倉快照：設定版本 guard、刪除同 connector 當天持倉、寫入新列與淨資產歷史在同一 batch                                                                               |
+| `scheduling/`                                                                             | 排程設定 API、到期工作選取、Queue producer／consumer、預設排程批次與停滯恢復                                                                                                      |
+| `reports/`                                                                                | 金融快照、報告查詢與修復、活動變化擷取與明細                                                                                                                                      |
 
 - Route 與 scheduler 透過 runtime registry dispatch，不新增 connector-specific switch。
 - 各來源直接引用 `features/sync` 的 record mapper 與 persistence，不經由 `manual-sync.ts` 匯出，也不依賴其他來源。
@@ -666,7 +668,7 @@ Connector 不直接寫入金融資料表。同步 service 依序執行：
 
 - **沒有信用卡**：銀行確認無卡時，connector 仍回傳正常的 `SyncResult`，支援存款者回傳存款，信用卡專用來源回傳空結果。空結果照常執行設定與 cursor 的 finalize，排程記為成功；不刪除既有的信用卡歷史，也不建立新的零餘額快照。無卡判斷留在 connector，共用 service 不得把未知的信用卡錯誤改成成功。各銀行的判斷依據見[連接器開發規範](004-connector-development.md#無信用卡情境)。
 - **帳戶改寫**：快照、交易、帳單與投資交易的 `id` 由寫入當下的帳戶與來源識別組成，conflict columns 包含 `account_id`。Lifecycle reconciliation（例如 `card-reconciliation.ts` 把單卡摘要帳戶併回實體卡）可以改寫既有列的 `account_id` 並保留 `id`，讓偏好、分類與發票引用不受影響。Promotion 前會把 staging 中同 `id` 的 payload 改用目前的 `account_id`，讓來源再次送出舊帳戶資料時更新同一列。改寫 `source_id` 等其他組成 `id` 的欄位不在此範圍，需另行處理重送衝突。
-- **待入帳授權**：已配對到入帳明細的授權保留在 `bank_transactions`，以 `matched_transaction_id` 記錄關係。活動、搜尋、發票配對候選與收支統計排除 `status = 'pending'` 且 `matched_transaction_id IS NOT NULL` 的列。來源不再回傳的未配對授權仍保留並顯示。各銀行的配對方式見[連接器開發規範](004-connector-development.md#信用卡交易階段與共用配對)。
+- **待入帳授權**：所有信用卡來源統一只有尚未請款的即時授權使用 `pending`，已請款未出帳與帳單明細皆為 `posted`。已配對到入帳明細的授權保留在 `bank_transactions`，以 `matched_transaction_id` 記錄關係。活動、搜尋、發票配對候選與收支統計排除 `status = 'pending'` 且 `matched_transaction_id IS NOT NULL` 的列。來源不再回傳的未配對授權仍保留並顯示；`features/bank/stale-authorization.ts` 依各信用卡帳戶已同步到的台北日期（最新餘額快照 `as_of_at` 與最新已入帳交易日取較晚者）計算，超過 `STALE_CARD_AUTHORIZATION_MAX_DAYS`（14）天仍未配對的信用卡 `pending` 授權於查詢期標記 `stalePending` 並預設排除計算（不寫入 `bank_transaction_preferences`，使用者手動設為計入永遠優先）。各銀行的配對與未出帳合併方式見[連接器開發規範](004-connector-development.md#信用卡交易階段與共用配對)。
 
 新增同步 entity 時，同時更新 `SyncEntityType`、promotion order、table／columns／conflict columns、record mapper 與 D1 migration；涉及四類核心風險時擴充既有測試。
 

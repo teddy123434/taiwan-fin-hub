@@ -1,3 +1,5 @@
+import { readFileSync } from "node:fs";
+import { resolve } from "node:path";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { createTestD1 } from "../../helpers/d1";
 import { isDefaultCalculationExcluded } from "../../../src/features/bank/calculation-service";
@@ -791,6 +793,310 @@ describe("信用卡繳款結構化配對（隔離 D1）", () => {
     expect(fullById.get("card-mgmt-fee")).toMatchObject({
       excludedFromCalculation: false,
       classification: { categoryId: "fee", source: "system_rule" },
+    });
+  });
+});
+
+describe("即時授權逾期未入帳自動排除計算（隔離 D1）", () => {
+  let db: D1Database;
+  let dispose: () => Promise<void>;
+
+  beforeAll(async () => {
+    const testDb = await createTestD1();
+    db = testDb.binding;
+    dispose = () => testDb.mf.dispose();
+    const now = "2026-11-20T08:00:00Z";
+    await db.batch([
+      ...[
+        ["taishin-card", "taishin", "台新銀行", "台新信用卡"],
+        ["esun-card", "esun", "玉山銀行", "玉山信用卡"],
+        ["sinopac-card", "sinopac", "永豐銀行", "永豐信用卡"],
+        ["fubon-card", "fubon", "台北富邦銀行", "富邦信用卡"],
+      ].map(([id, connectorId, institutionName, accountName]) =>
+        db
+          .prepare(
+            `INSERT INTO bank_accounts
+               (id, connector_id, source_id, institution_name, account_name, account_type, currency, created_at, updated_at)
+             VALUES (?, ?, ?, ?, ?, 'credit', 'TWD', ?, ?)`,
+          )
+          .bind(id, connectorId, id, institutionName, accountName, now, now),
+      ),
+      // 快照基準日：台新與富邦同步至 2026-11-20；永豐停留在 2026-11-12；玉山無快照（改依最新 posted 日）
+      ...[
+        ["snap-taishin", "taishin", "taishin-card", "2026-11-20T08:00:00Z"],
+        ["snap-sinopac", "sinopac", "sinopac-card", "2026-11-12T08:00:00Z"],
+        ["snap-fubon", "fubon", "fubon-card", "2026-11-20T08:00:00Z"],
+      ].map(([id, connectorId, accountId, asOfAt]) =>
+        db
+          .prepare(
+            `INSERT INTO bank_balance_snapshots
+               (id, connector_id, account_id, source_id, balance, currency, as_of_at, created_at, updated_at)
+             VALUES (?, ?, ?, ?, -1000, 'TWD', ?, ?, ?)`,
+          )
+          .bind(id, connectorId, accountId, id, asOfAt, now, now),
+      ),
+      ...[
+        // 台新：11/05 距 11/20 滿 15 天（超過 14 天）→ 逾期排除
+        [
+          "taishin-fuel-stale",
+          "taishin",
+          "taishin-card",
+          "pending",
+          "2026-11-05T10:00:00+08:00",
+          null,
+          -2250,
+          "台灣中油自助加油",
+        ],
+        // 台新：11/06 距 11/20 剛好 14 天 → 仍在等待期，維持計入
+        [
+          "taishin-boundary-14d",
+          "taishin",
+          "taishin-card",
+          "pending",
+          "2026-11-06T10:00:00+08:00",
+          null,
+          -1500,
+          "範例飯店",
+        ],
+        // 台新：11/03 逾期但使用者明確設定恢復計入（calculation_preference = 0）
+        [
+          "taishin-user-included",
+          "taishin",
+          "taishin-card",
+          "pending",
+          "2026-11-03T09:00:00+08:00",
+          null,
+          -3000,
+          "範例訂房",
+        ],
+        // 玉山無快照：最新 posted 在 11/25，11/10 的 pending 差 15 天 → 逾期排除
+        [
+          "esun-posted-latest",
+          "esun",
+          "esun-card",
+          "posted",
+          "2026-11-25",
+          "2026-11-26",
+          -2200,
+          "範例商城 01/12",
+        ],
+        [
+          "esun-installment-stale",
+          "esun",
+          "esun-card",
+          "pending",
+          "2026-11-10T11:00:00+08:00",
+          null,
+          -26400,
+          "範例商城",
+        ],
+        // 玉山無快照：11/05 已分類的逾期 pending 與 11/20 同商家同額 posted 退款，
+        // 單日／單筆查詢時也應查到該帳戶同步基準而排除逾期授權，避免隨查詢範圍改變退款歸類。
+        [
+          "esun-stale-purchase",
+          "esun",
+          "esun-card",
+          "pending",
+          "2026-11-05T11:00:00+08:00",
+          null,
+          -660,
+          "範例特約商",
+        ],
+        [
+          "esun-refund-after-stale",
+          "esun",
+          "esun-card",
+          "posted",
+          "2026-11-20",
+          "2026-11-21",
+          660,
+          "範例特約商",
+        ],
+        // 永豐停更於 11/12：11/01 的 pending 距基準日只差 11 天 → 不因系統時間誤判
+        [
+          "sinopac-paused-sync",
+          "sinopac",
+          "sinopac-card",
+          "pending",
+          "2026-11-01T12:00:00+08:00",
+          null,
+          -880,
+          "範例餐廳",
+        ],
+        // 台北富邦：未出帳已統一寫為 posted，滿 19 天仍維持計入且不標示逾期
+        [
+          "fubon-unbilled-posted",
+          "fubon",
+          "fubon-card",
+          "posted",
+          "2026-11-01",
+          null,
+          -1990,
+          "範例電商",
+        ],
+      ].map(
+        ([
+          id,
+          connectorId,
+          accountId,
+          status,
+          authorizedAt,
+          postedDate,
+          amount,
+          description,
+        ]) =>
+          db
+            .prepare(
+              `INSERT INTO bank_transactions
+                 (id, connector_id, account_id, source_id, status, authorized_at, posted_date, amount, currency, description, counterparty, created_at, updated_at)
+               VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'TWD', ?, ?, ?, ?)`,
+            )
+            .bind(
+              id,
+              connectorId,
+              accountId,
+              id,
+              status,
+              authorizedAt,
+              postedDate,
+              amount,
+              description,
+              description,
+              now,
+              now,
+            ),
+      ),
+      db
+        .prepare(
+          `INSERT INTO bank_transaction_preferences
+             (transaction_id, excluded_from_calculation, created_at, updated_at)
+           VALUES ('taishin-user-included', 0, ?, ?)`,
+        )
+        .bind(now, now),
+      db
+        .prepare(
+          `INSERT INTO classification_overrides
+             (id, target_type, target_id, category_id, created_at, updated_at)
+           VALUES ('override:bank_transaction:esun-stale-purchase', 'bank_transaction', 'esun-stale-purchase', 'food', ?, ?)`,
+        )
+        .bind(now, now),
+    ]);
+  });
+
+  afterAll(async () => {
+    await dispose();
+  });
+
+  it("依帳戶同步基準日排除超過 14 天的信用卡即時授權，保留使用者覆寫且不影響未出帳 posted 明細", async () => {
+    const { transactions } = await getBankRange(db, {
+      from: "2026-11-01",
+      to: "2026-12-01",
+    });
+    const byId = new Map(transactions.map((tx) => [tx.id, tx]));
+
+    expect(byId.get("taishin-fuel-stale")).toMatchObject({
+      stalePending: true,
+      excludedFromCalculation: true,
+    });
+    expect(byId.get("taishin-boundary-14d")).toMatchObject({
+      excludedFromCalculation: false,
+    });
+    expect(byId.get("taishin-boundary-14d")?.stalePending).toBeUndefined();
+    expect(byId.get("taishin-user-included")).toMatchObject({
+      stalePending: true,
+      excludedFromCalculation: false,
+    });
+    expect(byId.get("esun-installment-stale")).toMatchObject({
+      stalePending: true,
+      excludedFromCalculation: true,
+    });
+    expect(byId.get("sinopac-paused-sync")).toMatchObject({
+      excludedFromCalculation: false,
+    });
+    expect(byId.get("sinopac-paused-sync")?.stalePending).toBeUndefined();
+    expect(byId.get("fubon-unbilled-posted")).toMatchObject({
+      excludedFromCalculation: false,
+    });
+    expect(byId.get("fubon-unbilled-posted")?.stalePending).toBeUndefined();
+
+    // 無快照帳戶的單日與單筆查詢，退款配對對頁外逾期授權的排除結果須與整月一致。
+    const singleDay = await getBankRange(db, {
+      from: "2026-11-20",
+      to: "2026-11-21",
+    });
+    const [singleById] = await getBankTransactionsByIds(db, [
+      "esun-refund-after-stale",
+    ]);
+    for (const refundRow of [
+      byId.get("esun-refund-after-stale"),
+      singleDay.transactions.find((tx) => tx.id === "esun-refund-after-stale"),
+      singleById,
+    ]) {
+      expect(refundRow?.classification?.refund).toBeUndefined();
+      expect(refundRow?.classification?.source).toBe("fallback");
+    }
+  });
+
+  it("migration 0081 將四家既有信用卡未配對未出帳列升級為 posted，不動已隱藏列、存款與即時授權來源", async () => {
+    const now = "2026-11-20T08:00:00Z";
+    await db.batch([
+      db
+        .prepare(
+          `INSERT INTO bank_accounts
+             (id, connector_id, source_id, institution_name, account_name, account_type, currency, created_at, updated_at)
+           VALUES ('firstbank-sav', 'firstbank', 'bank:firstbank:1111:aaaa:TWD', '第一銀行', '活存', 'savings', 'TWD', ?, ?)`,
+        )
+        .bind(now, now),
+      // 富邦既有 19 天前舊版 pending 未出帳列（尚未配對）
+      db
+        .prepare(
+          `INSERT INTO bank_transactions
+             (id, connector_id, account_id, source_id, status, authorized_at, amount, currency, description, counterparty, raw_payload, created_at, updated_at)
+           VALUES ('mig-fubon-legacy', 'fubon', 'fubon-card', 'fubon:card:tx:v1:9876:2026-11-01:-750:1', 'pending', '2026-11-01', -750, 'TWD', '舊未出帳', '舊未出帳', '{"cardLast4":"9876"}', ?, ?)`,
+        )
+        .bind(now, now),
+      // 富邦既有已配對隱藏的舊版 pending 列（不可升級復活）
+      db
+        .prepare(
+          `INSERT INTO bank_transactions
+             (id, connector_id, account_id, source_id, status, authorized_at, amount, currency, description, counterparty, raw_payload, matched_transaction_id, created_at, updated_at)
+           VALUES ('mig-fubon-hidden', 'fubon', 'fubon-card', 'fubon:card:tx:v1:9876:2026-11-01:-1990:9', 'pending', '2026-11-01', -1990, 'TWD', '舊隱藏', '舊隱藏', '{}', 'fubon-unbilled-posted', ?, ?)`,
+        )
+        .bind(now, now),
+      // 第一銀行存款 pending 圈存列（不可被信用卡 migration 誤改）
+      db
+        .prepare(
+          `INSERT INTO bank_transactions
+             (id, connector_id, account_id, source_id, status, authorized_at, amount, currency, description, counterparty, raw_payload, created_at, updated_at)
+           VALUES ('mig-firstbank-sav-pending', 'firstbank', 'firstbank-sav', 'firstbank:dep:1', 'pending', '2026-11-01', -500, 'TWD', '存款圈存', '存款圈存', '{}', ?, ?)`,
+        )
+        .bind(now, now),
+    ]);
+
+    const migrationSql = readFileSync(
+      resolve(process.cwd(), "migrations/0081_unify_unbilled_card_posted.sql"),
+      "utf8",
+    );
+    await db.prepare(migrationSql).run();
+
+    const { transactions } = await getBankRange(db, {
+      from: "2026-11-01",
+      to: "2026-12-01",
+    });
+    const byId = new Map(transactions.map((tx) => [tx.id, tx]));
+    // 升級後的富邦舊未出帳列立即為 posted，不標記 stalePending、維持計入。
+    expect(byId.get("mig-fubon-legacy")).toMatchObject({
+      status: "posted",
+      excludedFromCalculation: false,
+    });
+    expect(byId.get("mig-fubon-legacy")?.stalePending).toBeUndefined();
+    // 已隱藏列維持隱藏不復活；存款圈存維持 pending；台新即時授權維持逾期排除。
+    expect(byId.has("mig-fubon-hidden")).toBe(false);
+    expect(byId.get("mig-firstbank-sav-pending")?.status).toBe("pending");
+    expect(byId.get("taishin-fuel-stale")).toMatchObject({
+      status: "pending",
+      stalePending: true,
+      excludedFromCalculation: true,
     });
   });
 });
