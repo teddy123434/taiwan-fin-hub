@@ -174,6 +174,9 @@ export function parseTaiwanUnrealizedResponse(
   if (!isRecord(unrealSums) || !Array.isArray(unrealSums.unreal_sum)) {
     protocolError(
       `P3:result{${shapeOf(Object.keys(result))}}unreal_sums=${shapeOf(unrealSums)}` +
+        (typeof result.msg === "string"
+          ? ` msg=${result.msg.replace(/\d/g, "#").replace(/\s+/g, " ").slice(0, 30)}`
+          : "") +
         (isRecord(unrealSums)
           ? `.unreal_sum=${shapeOf(unrealSums.unreal_sum)}`
           : ""),
