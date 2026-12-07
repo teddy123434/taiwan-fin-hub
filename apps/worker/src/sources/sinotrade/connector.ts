@@ -33,6 +33,7 @@ import {
 import {
   applyRealizedPnl,
   isSinotradeServiceSuspended,
+  isSinotradeServiceSuspendedMessage,
   parseTaiwanUnrealizedResponse,
   parseForeignUnrealizedResponse,
   parseSavingsAssetHtml,
@@ -95,15 +96,21 @@ function savingsPageUrl(page: Page) {
 // 豐存股維護時所有頁面都轉到這個維護頁。
 const SAVINGS_MAINTENANCE_PATH = /^\/Main\/Maintain\/?$/i;
 
+function serviceSuspendedError(platform: SinotradePlatform) {
+  return new SinotradeServiceSuspendedError(
+    platform === "savings"
+      ? "永豐證券豐存股系統維護中，請稍後再試。"
+      : undefined,
+  );
+}
+
 /** 維護頁屬官方暫停服務，不是登入失效或未知的登入步驟，不得要求使用者重新連線。 */
 function rejectSavingsMaintenance(url: URL) {
   if (
     url.origin === SINOTRADE_ORIGINS.savings &&
     SAVINGS_MAINTENANCE_PATH.test(url.pathname)
   )
-    throw new SinotradeServiceSuspendedError(
-      "永豐證券豐存股系統維護中，請稍後再試。",
-    );
+    throw serviceSuspendedError("savings");
 }
 
 function requireSavingsPage(page: Page) {
@@ -137,6 +144,22 @@ async function useDesktopUserAgent(browser: Browser) {
   await Promise.all((await browser.pages()).map(apply));
 }
 
+async function gotoSinotradeLoginPage(page: Page, url: string) {
+  for (let attempt = 1; ; attempt++) {
+    try {
+      await page.goto(url, {
+        waitUntil: "domcontentloaded",
+        timeout: NAVIGATION_TIMEOUT_MS,
+      });
+      return;
+    } catch (error) {
+      if (!isTransientNetworkError(error)) throw error;
+      if (attempt >= 2) throw new SinotradeNetworkError(error);
+      await new Promise((resolve) => setTimeout(resolve, 1_000));
+    }
+  }
+}
+
 async function restoreOrigin(
   page: Page,
   platform: SinotradePlatform,
@@ -166,16 +189,14 @@ async function restoreOrigin(
       origin,
       storage,
     );
-    await page.goto(origin + LOGIN_PATHS[platform], {
-      waitUntil: "domcontentloaded",
-      timeout: NAVIGATION_TIMEOUT_MS,
-    });
-    await page.removeScriptToEvaluateOnNewDocument(preload.identifier);
-  } else
-    await page.goto(origin + LOGIN_PATHS[platform], {
-      waitUntil: "domcontentloaded",
-      timeout: NAVIGATION_TIMEOUT_MS,
-    });
+    try {
+      await gotoSinotradeLoginPage(page, origin + LOGIN_PATHS[platform]);
+    } finally {
+      await page
+        .removeScriptToEvaluateOnNewDocument(preload.identifier)
+        .catch(() => undefined);
+    }
+  } else await gotoSinotradeLoginPage(page, origin + LOGIN_PATHS[platform]);
   if (platform === "savings") rejectSavingsMaintenance(new URL(page.url()));
 }
 
@@ -261,8 +282,11 @@ export async function prepareSinotradeLogin(
     );
     // Nothing can follow an official error (e.g. service paused): close the browser now
     // instead of keeping it alive for the whole login TTL.
-    if (isSinotradeOfficialLoginError(challenge))
+    if (isSinotradeOfficialLoginError(challenge)) {
+      if (isSinotradeServiceSuspendedMessage(challenge.message))
+        throw serviceSuspendedError(platform);
       throw new SinotradeConnectionError(challenge.message);
+    }
     retained = true;
     return {
       platform,
@@ -314,9 +338,20 @@ export function verifySinotradeLogin(
   config: SinotradeConfig,
   input: SinotradeVerificationInput,
 ) {
-  return withPendingLogin(binding, config, (browser, platform) =>
-    submitSinotradeVerification(browser, platform, input, config),
-  );
+  return withPendingLogin(binding, config, async (browser, platform) => {
+    const challenge = await submitSinotradeVerification(
+      browser,
+      platform,
+      input,
+      config,
+    );
+    if (
+      isSinotradeOfficialLoginError(challenge) &&
+      isSinotradeServiceSuspendedMessage(challenge.message)
+    )
+      throw serviceSuspendedError(platform);
+    return challenge;
+  });
 }
 
 /**
@@ -368,6 +403,8 @@ export async function completeSinotradeLogin(
     challenge: SinotradeVerificationChallenge;
     expiresAt: string;
   };
+  /** 第一個平台已驗證完成，但檢查或登入第二個平台時遇到官方暫停服務；Browser 已關閉。 */
+  suspended?: SinotradeServiceSuspendedError;
 }> {
   if (
     !config.browserSessionId ||
@@ -405,41 +442,57 @@ export async function completeSinotradeLogin(
     const otherPlatform = platform === "newweb" ? "savings" : "newweb";
     const otherPage = await browser.newPage();
     await otherPage.setViewport({ width: 1024, height: 768 });
-    await restoreOrigin(
-      otherPage,
-      otherPlatform,
-      restorableSinotradeState(webState, otherPlatform),
-      true,
-    );
     try {
-      if (otherPlatform === "newweb") await verifyNewwebSession(otherPage);
-      else await readSinotradeSavingsOverview(otherPage);
-      webState[otherPlatform] = await captureOrigin(otherPage, otherPlatform);
-    } catch (error) {
-      if (!isSinotradeAuthenticationRequiredError(error)) throw error;
-      const previousState = config.webState?.[otherPlatform];
-      if (previousState)
-        webState[otherPlatform] = { ...previousState, authenticated: false };
       await restoreOrigin(
         otherPage,
         otherPlatform,
         restorableSinotradeState(webState, otherPlatform),
         true,
       );
-      const challenge = await submitSinotradeCredentials(
-        browser,
-        otherPlatform,
-        config,
-      );
-      return {
-        webState,
-        pending: {
-          platform: otherPlatform,
-          challenge,
-          expiresAt: new Date(Date.now() + LOGIN_TTL_MS).toISOString(),
-          browserSessionId: browser.sessionId(),
-        },
-      };
+      try {
+        if (otherPlatform === "newweb") await verifyNewwebSession(otherPage);
+        else await readSinotradeSavingsOverview(otherPage);
+        webState[otherPlatform] = await captureOrigin(otherPage, otherPlatform);
+      } catch (error) {
+        if (!isSinotradeAuthenticationRequiredError(error)) throw error;
+        const previousState = config.webState?.[otherPlatform];
+        if (previousState)
+          webState[otherPlatform] = { ...previousState, authenticated: false };
+        await restoreOrigin(
+          otherPage,
+          otherPlatform,
+          restorableSinotradeState(webState, otherPlatform),
+          true,
+        );
+        const challenge = await submitSinotradeCredentials(
+          browser,
+          otherPlatform,
+          config,
+        );
+        if (
+          isSinotradeOfficialLoginError(challenge) &&
+          isSinotradeServiceSuspendedMessage(challenge.message)
+        )
+          throw serviceSuspendedError(otherPlatform);
+        return {
+          webState,
+          pending: {
+            platform: otherPlatform,
+            challenge,
+            expiresAt: new Date(Date.now() + LOGIN_TTL_MS).toISOString(),
+            browserSessionId: browser.sessionId(),
+          },
+        };
+      }
+    } catch (error) {
+      if (error instanceof SinotradeServiceSuspendedError) {
+        closed = await closeBrowserSession(binding, browser);
+        return {
+          webState: { ...config.webState, [platform]: state },
+          suspended: error,
+        };
+      }
+      throw error;
     }
     closed = await closeBrowserSession(binding, browser);
     if (!closed) throw new BrowserSessionCleanupError();
@@ -553,6 +606,12 @@ export async function signInSinotradeUnattended(
     throw error;
   }
   if (challenge.step === "ready") return;
+  // 官方在登入頁顯示暫停服務／系統維護不是登入失效，不得把平台標成未連線或要求重新連線。
+  if (
+    isSinotradeOfficialLoginError(challenge) &&
+    isSinotradeServiceSuspendedMessage(challenge.message)
+  )
+    throw serviceSuspendedError(platform);
   throw new SinotradeUnattendedLoginError(
     platform,
     challenge.step,
@@ -579,10 +638,11 @@ async function reloginSinotradePlatform(
       for (const key of ["newweb_token", "acnts", "userID"])
         localStorage.removeItem(key);
     }, SINOTRADE_ORIGINS.newweb);
-  await page.goto(SINOTRADE_ORIGINS[platform] + LOGIN_PATHS[platform], {
-    waitUntil: "domcontentloaded",
-    timeout: NAVIGATION_TIMEOUT_MS,
-  });
+  await gotoSinotradeLoginPage(
+    page,
+    SINOTRADE_ORIGINS[platform] + LOGIN_PATHS[platform],
+  );
+  if (platform === "savings") rejectSavingsMaintenance(new URL(page.url()));
   await signInSinotradeUnattended(browser, platform, config);
 }
 
@@ -1046,6 +1106,7 @@ export async function fetchSinotradeSnapshot(
     );
     if (error instanceof PageUnresponsiveError || isBrowserClosedError(error))
       throw new SinotradeBrowserClosedError(error);
+    if (isTransientNetworkError(error)) throw new SinotradeNetworkError(error);
     throw error;
   } finally {
     clearTimeout(timer);
@@ -1064,6 +1125,20 @@ class SinotradeSyncTimeoutError extends Error {
 
 const BROWSER_CLOSED_ERROR =
   /Target closed|Session closed|Connection closed|WebSocket is not open|browser has disconnected|Browser closed/i;
+const TRANSIENT_NETWORK_ERROR =
+  /net::ERR_(?:CONNECTION_(?:RESET|CLOSED|REFUSED|TIMED_OUT)|TIMED_OUT|NETWORK_CHANGED|INTERNET_DISCONNECTED|NAME_NOT_RESOLVED|EMPTY_RESPONSE|HTTP2_PROTOCOL_ERROR)/i;
+
+function isTransientNetworkError(error: unknown) {
+  return error instanceof Error && TRANSIENT_NETWORK_ERROR.test(error.message);
+}
+
+/** 連線至永豐證券官方網站時網路中斷或重設；屬暫時性異常，不清除已保存的登入狀態。 */
+export class SinotradeNetworkError extends Error {
+  constructor(cause: unknown) {
+    super("無法連線到永豐證券官方網站，請稍後再試。", { cause });
+    this.name = "SinotradeNetworkError";
+  }
+}
 
 function isBrowserClosedError(error: unknown) {
   if (

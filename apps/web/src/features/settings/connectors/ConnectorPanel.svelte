@@ -99,6 +99,7 @@
   let otp = $state("");
   let ctbcVerificationBusy = $state(false);
   let sinotradeVerificationBusy = $state(false);
+  let sinotradeConnectionError = $state(false);
   let sinotradeCredentialsVersion = $state(0);
   let sinotradeConnection = $state<{ connect: () => Promise<boolean> }>();
   let sinotradeStartBusy = $state(false);
@@ -606,6 +607,7 @@
       bankCaptchaKind = data.captchaKind ?? "numeric";
     },
     onError: (e) => (error = e instanceof Error ? e.message : "取得驗證碼失敗"),
+    onSettled: () => qc.invalidateQueries({ queryKey: queryKeys.syncJobs }),
   }));
   const verifyCaptchaBank = createMutation(() => ({
     mutationFn: () => {
@@ -637,7 +639,6 @@
     onError: (e) => {
       if (needsNextbankCaptcha(connectorId, e)) {
         prepareCaptchaBank.mutate();
-        qc.invalidateQueries({ queryKey: queryKeys.syncJobs });
         return;
       }
       if (isBankOtpRequired(connectorId, e)) {
@@ -660,6 +661,7 @@
         });
       }
     },
+    onSettled: () => qc.invalidateQueries({ queryKey: queryKeys.syncJobs }),
   }));
   const verifyMegabankOtp = createMutation(() => ({
     mutationFn: () => {
@@ -695,6 +697,7 @@
         queryKey: queryKeys.connectorSettings(connectorId),
       });
     },
+    onSettled: () => qc.invalidateQueries({ queryKey: queryKeys.syncJobs }),
   }));
   const verifyOtp = createMutation(() => ({
     mutationFn: () => {
@@ -717,6 +720,7 @@
       }
       error = e instanceof Error ? e.message : "驗證失敗";
     },
+    onSettled: () => qc.invalidateQueries({ queryKey: queryKeys.syncJobs }),
   }));
 
   const requestCathayOtp = createMutation(() => ({
@@ -735,6 +739,7 @@
       if (handleCathayVerificationRequired(e)) return;
       error = e instanceof Error ? e.message : "寄送驗證碼失敗";
     },
+    onSettled: () => qc.invalidateQueries({ queryKey: queryKeys.syncJobs }),
   }));
 
   const verifyCathayOtp = createMutation(() => ({
@@ -755,6 +760,7 @@
       }
       error = e instanceof Error ? e.message : "驗證失敗";
     },
+    onSettled: () => qc.invalidateQueries({ queryKey: queryKeys.syncJobs }),
   }));
 
   function handleTdccVerificationRequired(errorValue: unknown) {
@@ -1182,7 +1188,7 @@
     ? "rounded-none border-0 bg-transparent p-0 shadow-none"
     : "p-4"}
 >
-  <div class="flex flex-wrap items-start justify-between gap-3">
+  <div class="grid gap-3">
     <div>
       <h2 class="text-lg font-semibold">
         {embedded ? "連線與同步" : title}
@@ -1382,15 +1388,17 @@
         {demoMode}
         disabled={syncBusy || sync.isPending || save.isPending}
         bind:busy={sinotradeVerificationBusy}
+        bind:hasError={sinotradeConnectionError}
         onConnected={syncAfterSinotradeConnection}
         onCancelled={() => {
           sinotradeSyncAfterConnect = false;
         }}
         onChanged={async () => {
           await Promise.all([
-            qc.refetchQueries({
-              queryKey: queryKeys.connectorSettings(connectorId),
-            }),
+            qc.refetchQueries(
+              { queryKey: queryKeys.connectorSettings(connectorId) },
+              { throwOnError: true },
+            ),
             qc.refetchQueries({ queryKey: queryKeys.syncJobs }),
           ]);
         }}
@@ -1757,7 +1765,7 @@
         {/if}
       </div>
     {/if}
-    {#if connectorId !== "nextbank" && !sinotradeSetup && (error || ((job?.lastStatus === "failed" || job?.lastStatus === "needs_user_action") && !bankCaptchaImage))}<p
+    {#if connectorId !== "nextbank" && !sinotradeSetup && !sinotradeConnectionError && (error || ((job?.lastStatus === "failed" || job?.lastStatus === "needs_user_action") && !bankCaptchaImage))}<p
         class="mt-2 text-sm text-coral"
       >
         {error

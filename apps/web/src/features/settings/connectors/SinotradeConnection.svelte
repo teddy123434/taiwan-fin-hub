@@ -60,6 +60,7 @@
     demoMode = false,
     disabled = false,
     busy = $bindable(false),
+    hasError = $bindable(false),
     onChanged,
     onConnected,
     onCancelled,
@@ -77,6 +78,7 @@
     demoMode?: boolean;
     disabled?: boolean;
     busy?: boolean;
+    hasError?: boolean;
     onChanged: () => Promise<void>;
     onConnected?: () => void;
     onCancelled?: () => void;
@@ -192,24 +194,26 @@
       ? `${Math.floor(secondsRemaining / 60)}:${String(secondsRemaining % 60).padStart(2, "0")}`
       : "0:00",
   );
-  const showCountdown = $derived(pending !== null && !expired && !blocked);
+  const showCountdown = $derived(
+    pending !== null && !isBusy && !expired && !blocked,
+  );
   const urgent = $derived(secondsRemaining !== null && secondsRemaining <= 60);
 
-  // 進度：登入憑證、新理財網、豐存股、首次同步；第一個未完成的步驟是目前步驟。
+  // 進度：登入憑證、新理財網、豐存股；尚未完成首次同步時加上「首次同步」。第一個未完成的步驟是目前步驟。
   const progress = $derived.by(() => {
     const credentialsSaved = configured && credentialsComplete;
     const newwebDone = credentialsSaved && platforms.newweb;
     const savingsDone = newwebDone && platforms.savings;
-    const syncDone = savingsDone && synced && !syncing;
+    const steps = synced
+      ? [credentialsSaved, newwebDone, savingsDone]
+      : [credentialsSaved, newwebDone, savingsDone, false];
     let currentFound = false;
-    return [credentialsSaved, newwebDone, savingsDone, syncDone].map(
-      (done): "done" | "current" | "todo" => {
-        if (done) return "done";
-        if (currentFound) return "todo";
-        currentFound = true;
-        return "current";
-      },
-    );
+    return steps.map((done): "done" | "current" | "todo" => {
+      if (done) return "done";
+      if (currentFound) return "todo";
+      currentFound = true;
+      return "current";
+    });
   });
   const progressVisible = $derived(progress.some((state) => state !== "done"));
   const progressHint = $derived.by(() => {
@@ -496,6 +500,15 @@
         if (!destroyed && !error)
           error = "連線狀態暫時無法更新，請重新整理頁面。";
       }
+      // 失敗後若後端已關閉並清除 pending session（例如官方維護或逾時），同步清掉本機殘留的步驟與倒數。
+      if (!destroyed && refreshed && !successful) {
+        await tick();
+        if (!destroyed && !verificationPending) {
+          pending = null;
+          values = {};
+          otpSentVia = "";
+        }
+      }
       operation = null;
       working = null;
       busy = false;
@@ -632,10 +645,15 @@
     return () => clearInterval(timer);
   });
 
+  $effect(() => {
+    hasError = Boolean(error);
+  });
+
   onDestroy(() => {
     destroyed = true;
     values = {};
     busy = false;
+    hasError = false;
   });
 </script>
 
