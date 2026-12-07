@@ -31,9 +31,12 @@ export function taiwanUnrealizedRequestBody(
 
 /** 純協定資料不完整或驗證失敗時使用固定訊息，避免把外部回應內容寫入錯誤。 */
 export class SinotradeProtocolError extends Error {
-  constructor() {
-    super("永豐證券持倉回應格式錯誤");
+  /** 只含程式位置編號或欄位名稱，不含官方回應內容。 */
+  readonly reason: string;
+  constructor(reason = "?") {
+    super(`永豐證券持倉回應格式錯誤（${reason}）`);
     this.name = "SinotradeProtocolError";
+    this.reason = reason;
   }
 }
 
@@ -80,43 +83,43 @@ export function isSinotradeServiceSuspended(payload: unknown): boolean {
   );
 }
 
-function protocolError(): never {
-  throw new SinotradeProtocolError();
+function protocolError(reason: string): never {
+  throw new SinotradeProtocolError(reason);
 }
 
 function stringField(record: SinotradeRecord, field: string): string {
-  if (typeof record[field] !== "string") protocolError();
+  if (typeof record[field] !== "string") protocolError(`str:${field}`);
   return record[field] as string;
 }
 
 function nonEmptyStringField(record: SinotradeRecord, field: string): string {
   const value = stringField(record, field).trim();
-  if (!value) protocolError();
+  if (!value) protocolError(`empty:${field}`);
   return value;
 }
 
-function finiteNumber(value: unknown): number {
+function finiteNumber(value: unknown, field = "?"): number {
   if (typeof value === "number") {
     if (Number.isFinite(value)) return value;
-    protocolError();
+    protocolError(`num:${field}`);
   }
   if (typeof value === "string") {
     const normalized = value.trim().replace(/,/g, "");
     if (!/^[+-]?(?:\d+(?:\.\d*)?|\.\d+)$/.test(normalized)) {
-      protocolError();
+      protocolError(`num:${field}`);
     }
     const parsed = Number(normalized);
     if (Number.isFinite(parsed)) return parsed;
   }
-  protocolError();
+  protocolError(`num:${field}`);
 }
 
 function numberField(record: SinotradeRecord, field: string): number {
-  return finiteNumber(record[field]);
+  return finiteNumber(record[field], field);
 }
 
 function booleanField(record: SinotradeRecord, field: string): boolean {
-  if (typeof record[field] !== "boolean") protocolError();
+  if (typeof record[field] !== "boolean") protocolError(`bool:${field}`);
   return record[field] as boolean;
 }
 
@@ -141,31 +144,31 @@ function isTaiwanAggregateRow(row: SinotradeRecord): boolean {
 export function parseTaiwanUnrealizedResponse(
   payload: unknown,
 ): SinotradeHolding[] {
-  if (!isRecord(payload) || payload.success !== "True") protocolError();
+  if (!isRecord(payload) || payload.success !== "True") protocolError("P1");
 
   const result = payload.result;
-  if (!isRecord(result)) protocolError();
+  if (!isRecord(result)) protocolError("P2");
   const unrealSums = result.unreal_sums;
   if (!isRecord(unrealSums) || !Array.isArray(unrealSums.unreal_sum)) {
-    protocolError();
+    protocolError("P3");
   }
 
   const rows = unrealSums.unreal_sum as unknown[];
   if (rows.length === 0) return [];
 
   const total = rows[rows.length - 1];
-  if (!isRecord(total) || !isTaiwanAggregateRow(total)) protocolError();
+  if (!isRecord(total) || !isTaiwanAggregateRow(total)) protocolError("P4");
 
   const positionRows = rows.slice(0, -1);
   if (positionRows.some((row) => isRecord(row) && isTaiwanAggregateRow(row))) {
-    protocolError();
+    protocolError("P5");
   }
 
   return positionRows.map((row) => {
-    if (!isRecord(row)) protocolError();
+    if (!isRecord(row)) protocolError("P6");
     const positionType = nonEmptyStringField(row, "ttypename");
     // `nowamt` 的負債／融資口徑尚未納入 portable contract，第一版只允許現股。
-    if (positionType !== "現股") protocolError();
+    if (positionType !== "現股") protocolError("P7");
     return {
       symbol: nonEmptyStringField(row, "stock"),
       name: nonEmptyStringField(row, "stocknm"),
@@ -182,7 +185,7 @@ export function parseTaiwanUnrealizedResponse(
 }
 
 function findJsonArrayEnd(source: string, start: number): number {
-  if (source[start] !== "[") protocolError();
+  if (source[start] !== "[") protocolError("P8");
 
   const stack: string[] = [];
   let inString = false;
@@ -206,13 +209,13 @@ function findJsonArrayEnd(source: string, start: number): number {
         (character === "]" && opening !== "[") ||
         (character === "}" && opening !== "{")
       ) {
-        protocolError();
+        protocolError("P9");
       }
       if (stack.length === 0) return index + 1;
     }
   }
 
-  protocolError();
+  protocolError("P10");
 }
 
 function extractSavingsAssetDatas(html: string): unknown[] {
@@ -225,21 +228,21 @@ function extractSavingsAssetDatas(html: string): unknown[] {
       const assetStart = (assetMatch.index ?? -1) + assetMatch[0].length;
       const assetEnd = findJsonArrayEnd(script, assetStart);
       if (!/^\s*,\s*actype\s*:/.test(script.slice(assetEnd))) {
-        protocolError();
+        protocolError("P11");
       }
 
       let parsed: unknown;
       try {
         parsed = JSON.parse(script.slice(assetStart, assetEnd));
       } catch {
-        protocolError();
+        protocolError("P12");
       }
-      if (!Array.isArray(parsed)) protocolError();
+      if (!Array.isArray(parsed)) protocolError("P13");
       candidates.push(parsed as unknown[]);
     }
   }
 
-  if (candidates.length !== 1) protocolError();
+  if (candidates.length !== 1) protocolError("P14");
   return candidates[0];
 }
 
@@ -248,7 +251,7 @@ function savingsAssetTypes(
   market: "TW" | "US",
 ): string[] | null {
   if (market === "US") {
-    if (value !== null) protocolError();
+    if (value !== null) protocolError("P15");
     return null;
   }
   // The page's category filter values: 0 is 現股, 1 is 融資, 2 is 融券.
@@ -257,7 +260,7 @@ function savingsAssetTypes(
     value.length === 0 ||
     !value.every((item) => item === "0")
   ) {
-    protocolError();
+    protocolError("P16");
   }
   return ["現股"];
 }
@@ -266,7 +269,7 @@ export function parseSavingsAssetHtml(
   html: string,
   context: { market: "TW" | "US"; currency: "TWD" | "USD" },
 ): SinotradeHolding[] {
-  if (typeof html !== "string") protocolError();
+  if (typeof html !== "string") protocolError("P17");
   if (
     !context ||
     !(
@@ -274,22 +277,22 @@ export function parseSavingsAssetHtml(
       (context.market === "US" && context.currency === "USD")
     )
   ) {
-    protocolError();
+    protocolError("P18");
   }
 
   const rows = extractSavingsAssetDatas(html);
   return rows.map((row) => {
-    if (!isRecord(row)) protocolError();
+    if (!isRecord(row)) protocolError("P19");
     const assetTypes = savingsAssetTypes(row.AssetType, context.market);
-    if (assetTypes?.some((type) => type !== "現股")) protocolError();
+    if (assetTypes?.some((type) => type !== "現股")) protocolError("P20");
     // These fields are present in the Vue model and guard against parsing a different page.
     booleanField(row, "AgreedUnit");
-    if (booleanField(row, "NeedReCalculate")) protocolError();
+    if (booleanField(row, "NeedReCalculate")) protocolError("P21");
     if (
       row.AlreadyOpenDividendReinvest !== undefined &&
       typeof row.AlreadyOpenDividendReinvest !== "boolean"
     ) {
-      protocolError();
+      protocolError("P22");
     }
 
     return {
@@ -308,9 +311,9 @@ export function parseSavingsAssetHtml(
 }
 
 function foreignCurrency(value: unknown): "TWD" | "USD" {
-  if (typeof value !== "string") protocolError();
+  if (typeof value !== "string") protocolError("P23");
   const currency = value.trim().toUpperCase();
-  if (currency !== "TWD" && currency !== "USD") protocolError();
+  if (currency !== "TWD" && currency !== "USD") protocolError("P24");
   return currency;
 }
 
@@ -321,25 +324,25 @@ function foreignCurrency(value: unknown): "TWD" | "USD" {
 export function parseForeignUnrealizedResponse(
   payload: unknown,
 ): SinotradeHolding[] {
-  if (!isRecord(payload) || payload.success !== true) protocolError();
-  if (typeof payload.message !== "string") protocolError();
+  if (!isRecord(payload) || payload.success !== true) protocolError("P25");
+  if (typeof payload.message !== "string") protocolError("P26");
 
   const result = payload.result;
-  if (!isRecord(result)) protocolError();
-  if (stringField(result, "market").trim() !== "US") protocolError();
+  if (!isRecord(result)) protocolError("P27");
+  if (stringField(result, "market").trim() !== "US") protocolError("P28");
   if (!Array.isArray(result.data) || !Array.isArray(result.sum_data)) {
-    protocolError();
+    protocolError("P29");
   }
 
   const status = result.status;
-  if (!isRecord(status) || status.success !== true) protocolError();
+  if (!isRecord(status) || status.success !== true) protocolError("P30");
   if (typeof status.message !== "string" || typeof status.source !== "string") {
-    protocolError();
+    protocolError("P31");
   }
 
   return (result.data as unknown[]).map((row) => {
-    if (!isRecord(row)) protocolError();
-    if (stringField(row, "market").trim() !== "US") protocolError();
+    if (!isRecord(row)) protocolError("P32");
+    if (stringField(row, "market").trim() !== "US") protocolError("P33");
 
     const currency = foreignCurrency(row.curr);
     const suffix = currency.toLowerCase();
@@ -427,7 +430,7 @@ function calendarDate(value: string, separator: "" | "/"): string {
       ? /^(\d{4})(\d{2})(\d{2})$/
       : /^(\d{4})\/(\d{2})\/(\d{2})$/;
   const match = pattern.exec(value.trim());
-  if (!match) protocolError();
+  if (!match) protocolError("P34");
   const [, year, month, day] = match;
   const date = new Date(Date.UTC(Number(year), Number(month) - 1, Number(day)));
   if (
@@ -435,7 +438,7 @@ function calendarDate(value: string, separator: "" | "/"): string {
     date.getUTCMonth() !== Number(month) - 1 ||
     date.getUTCDate() !== Number(day)
   )
-    protocolError();
+    protocolError("P35");
   return `${year}-${month}-${day}`;
 }
 
@@ -460,23 +463,23 @@ const sumOf = (values: number[]) =>
 export function parseTaiwanStatementResponse(
   payload: unknown,
 ): SinotradeTrade[] {
-  if (!isRecord(payload) || payload.success !== "True") protocolError();
+  if (!isRecord(payload) || payload.success !== "True") protocolError("P36");
   const result = payload.result;
-  if (!isRecord(result)) protocolError();
+  if (!isRecord(result)) protocolError("P37");
   // 區間內沒有成交時，同一系列的 API 以「查無資料」回覆。
   if (result.data === undefined && result.msg === "查無資料") return [];
-  if (!Array.isArray(result.data)) protocolError();
+  if (!Array.isArray(result.data)) protocolError("P38");
 
   const rows = (result.data as unknown[]).map((row) => {
-    if (!isRecord(row)) protocolError();
+    if (!isRecord(row)) protocolError("P39");
     const rawSide = stringField(row, "bs");
-    if (rawSide !== "B" && rawSide !== "S") protocolError();
+    if (rawSide !== "B" && rawSide !== "S") protocolError("P40");
     const side: "B" | "S" = rawSide === "B" ? "B" : "S";
     // ttype 1 是一般現股；Z 是官方對帳單中的另一種現股交易別（樣本為零股／盤後定價），
     // 官方合計也含這些列；融資、融券等其他交易別仍不猜測。
     const tradeType = stringField(row, "ttype");
-    if (tradeType !== "1" && tradeType !== "Z") protocolError();
-    if (stringField(row, "currency").trim() !== "TWD") protocolError();
+    if (tradeType !== "1" && tradeType !== "Z") protocolError("P41");
+    if (stringField(row, "currency").trim() !== "TWD") protocolError("P42");
     const quantity = numberField(row, "qty");
     const price = numberField(row, "price");
     const amount = numberField(row, "amt");
@@ -484,15 +487,15 @@ export function parseTaiwanStatementResponse(
     const tax = numberField(row, "tax");
     const payable = numberField(row, "payable");
     const receivable = numberField(row, "receivable");
-    if (quantity <= 0 || price <= 0 || amount <= 0) protocolError();
-    if (fee < 0 || tax < 0 || payable < 0 || receivable < 0) protocolError();
+    if (quantity <= 0 || price <= 0 || amount <= 0) protocolError("P43");
+    if (fee < 0 || tax < 0 || payable < 0 || receivable < 0) protocolError("P44");
     // 買進只有應付、賣出只有應收；兩邊都有或都沒有就是無法解讀。
     if (
       side === "B"
         ? payable <= 0 || receivable !== 0
         : receivable <= 0 || payable !== 0
     )
-      protocolError();
+      protocolError("P45");
     const symbol = nonEmptyStringField(row, "stock");
     const tradeDate = calendarDate(stringField(row, "tdate"), "");
     const orderNo = nonEmptyStringField(row, "ord_no");
@@ -528,7 +531,7 @@ export function parseTaiwanStatementResponse(
     sumOf(rows.map((row) => row.receivable)) !==
       sumOf([numberField(result, "receivable_sum")])
   )
-    protocolError();
+    protocolError("P46");
 
   return uniqueTradeKeys(
     rows.map(
@@ -614,28 +617,28 @@ export type SinotradeRealizedRow = {
 export function parseTaiwanRealizedResponse(
   payload: unknown,
 ): SinotradeRealizedRow[] {
-  if (!isRecord(payload) || payload.success !== "True") protocolError();
+  if (!isRecord(payload) || payload.success !== "True") protocolError("P47");
   const result = payload.result;
-  if (!isRecord(result)) protocolError();
+  if (!isRecord(result)) protocolError("P48");
   if (result.profit_sums === undefined && result.msg === "查無資料") return [];
-  if (!isRecord(result.profit_sums)) protocolError();
+  if (!isRecord(result.profit_sums)) protocolError("P49");
   const entries = result.profit_sums.profit_sum;
-  if (!Array.isArray(entries) || entries.length < 2) protocolError();
+  if (!Array.isArray(entries) || entries.length < 2) protocolError("P50");
 
   const total = entries[entries.length - 1];
-  if (!isRecord(total) || total.no !== "合計") protocolError();
+  if (!isRecord(total) || total.no !== "合計") protocolError("P51");
   const rows = (entries.slice(0, -1) as unknown[]).map(
     (row): SinotradeRealizedRow => {
-      if (!isRecord(row)) protocolError();
-      if (stringField(row, "ttype") !== "0") protocolError();
-      if (stringField(row, "currency").trim() !== "NTD") protocolError();
+      if (!isRecord(row)) protocolError("P52");
+      if (stringField(row, "ttype") !== "0") protocolError("P53");
+      if (stringField(row, "currency").trim() !== "NTD") protocolError("P54");
       const quantity = numberField(row, "cqty");
       const price = numberField(row, "price");
       const proceeds = numberField(row, "scost");
       const cost = numberField(row, "bcost");
       const profit = numberField(row, "profit");
-      if (quantity <= 0 || price <= 0 || proceeds <= 0) protocolError();
-      if (sumOf([proceeds - cost]) !== sumOf([profit])) protocolError();
+      if (quantity <= 0 || price <= 0 || proceeds <= 0) protocolError("P55");
+      if (sumOf([proceeds - cost]) !== sumOf([profit])) protocolError("P56");
       return {
         tradeDate: calendarDate(stringField(row, "tdate"), ""),
         orderNo: nonEmptyStringField(row, "dseq"),
@@ -658,7 +661,7 @@ export function parseTaiwanRealizedResponse(
     sumOf(rows.map((row) => row.profit)) !==
       sumOf([numberField(total, "profit")])
   )
-    protocolError();
+    protocolError("P57");
   return rows;
 }
 
@@ -691,7 +694,7 @@ export function applyRealizedPnl(
         realizedKey(trade),
         (sellCounts.get(realizedKey(trade)) ?? 0) + 1,
       );
-  if ([...groups.keys()].some((key) => !sellCounts.has(key))) protocolError();
+  if ([...groups.keys()].some((key) => !sellCounts.has(key))) protocolError("P58");
 
   return trades.map((trade) => {
     if (trade.side !== "S") return trade;
@@ -702,7 +705,7 @@ export function applyRealizedPnl(
       sumOf(group.map((row) => row.quantity)) !== trade.quantity ||
       sumOf(group.map((row) => row.proceeds)) !== sumOf([trade.amount])
     )
-      protocolError();
+      protocolError("P59");
     const cost = sumOf(group.map((row) => row.cost));
     return {
       ...trade,
@@ -736,7 +739,7 @@ export function parseSavingsTransactionTable(
     (context.market === "TW" && context.currency === "TWD") ||
     (context.market === "US" && context.currency === "USD")
   ))
-    protocolError();
+    protocolError("P60");
   if (table === null) return [];
   if (
     table.headers.length !== 10 ||
@@ -744,24 +747,24 @@ export function parseSavingsTransactionTable(
       ([index, label]) => table.headers[index] !== label,
     )
   )
-    protocolError();
+    protocolError("P61");
 
   const trades = table.rows.map((cells) => {
-    if (cells.length !== 10) protocolError();
+    if (cells.length !== 10) protocolError("P62");
     const tradeDate = calendarDate(cells[0]!, "/");
     const [symbol] = cells[1]!.trim().split(/\s+/);
     const name = cells[2]!.trim();
     // 代碼與名稱欄位必須互相吻合，欄位錯位時不會被誤認。
     if (!symbol || !name || cells[1]!.trim() !== `${symbol} ${name}`)
-      protocolError();
+      protocolError("P63");
     const quantity = finiteNumber(cells[3]);
     const price = finiteNumber(cells[4]);
     const fee = finiteNumber(cells[5]);
     const cost = finiteNumber(cells[6]);
-    if (quantity <= 0 || price <= 0 || fee < 0 || cost <= 0) protocolError();
+    if (quantity <= 0 || price <= 0 || fee < 0 || cost <= 0) protocolError("P64");
     // 均價與數量都是四捨五入後的顯示值，容許對應的誤差。
     if (Math.abs(quantity * price + fee - cost) > quantity * 0.006 + 0.05)
-      protocolError();
+      protocolError("P65");
     return {
       key: [tradeDate, "B", symbol, quantity, price].join(":"),
       symbol,
