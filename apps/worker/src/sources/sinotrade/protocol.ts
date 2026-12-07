@@ -83,6 +83,28 @@ export function isSinotradeServiceSuspended(payload: unknown): boolean {
   );
 }
 
+/** 診斷用：只描述型別與欄位名稱，不含任何值。 */
+function shapeOf(value: unknown): string {
+  if (value === null) return "null";
+  if (value === undefined) return "undefined";
+  if (Array.isArray(value)) {
+    return value.every((item) => typeof item === "string")
+      ? value
+          .slice(0, 12)
+          .map((item) => String(item).replace(/[^A-Za-z0-9_]/g, "").slice(0, 24))
+          .join(",")
+      : `array(${value.length})`;
+  }
+  if (typeof value === "string") return `str(${value.length})`;
+  if (isRecord(value)) {
+    const keys = Object.keys(value)
+      .slice(0, 12)
+      .map((key) => key.replace(/[^A-Za-z0-9_]/g, "").slice(0, 24));
+    return `obj{${keys.join(",")}}`;
+  }
+  return typeof value;
+}
+
 function protocolError(reason: string): never {
   throw new SinotradeProtocolError(reason);
 }
@@ -150,7 +172,12 @@ export function parseTaiwanUnrealizedResponse(
   if (!isRecord(result)) protocolError("P2");
   const unrealSums = result.unreal_sums;
   if (!isRecord(unrealSums) || !Array.isArray(unrealSums.unreal_sum)) {
-    protocolError("P3");
+    protocolError(
+      `P3:result{${shapeOf(Object.keys(result))}}unreal_sums=${shapeOf(unrealSums)}` +
+        (isRecord(unrealSums)
+          ? `.unreal_sum=${shapeOf(unrealSums.unreal_sum)}`
+          : ""),
+    );
   }
 
   const rows = unrealSums.unreal_sum as unknown[];
