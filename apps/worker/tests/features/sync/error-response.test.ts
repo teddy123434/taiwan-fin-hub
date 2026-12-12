@@ -1,3 +1,4 @@
+import { NextbankApiClient } from "../../../src/sources/nextbank/api";
 import { describe, expect, it } from "vitest";
 import type { SyncErrorCode } from "@taiwan-fin-hub/shared";
 import {
@@ -72,7 +73,10 @@ import {
 } from "../../../src/sources/rakuten/connector";
 import { SinopacBrowserCapacityError } from "../../../src/sources/sinopac/connector";
 import { SinopacVerificationRequiredError } from "../../../src/sources/sinopac/verification-error";
-import { SkbankConnectionError } from "../../../src/sources/skbank/mobile-api";
+import {
+  createSkbankConnector,
+  SkbankConnectionError,
+} from "../../../src/sources/skbank/mobile-api";
 import { SkbankProtocolError } from "../../../src/sources/skbank/protocol";
 import {
   TaishinBrowserCapacityError,
@@ -567,3 +571,53 @@ describe("syncFailureInput", () => {
     ).toMatchObject({ status: "failed", errorCode: "USER_ACTION_REQUIRED" });
   });
 });
+
+it.each([
+  [new Response("untrusted", { status: 503 }), "銀行回傳 HTTP 503"],
+  [
+    Response.json({
+      ReturnCode: "MB123",
+      ReturnMessage: "系統維護中 untrusted",
+    }),
+    "銀行回報系統正在維護",
+  ],
+  [
+    Response.json({ ReturnCode: "MB123", ReturnMessage: "untrusted" }),
+    "銀行拒絕此查詢（MB123）",
+  ],
+] as const)("新光同步只顯示失敗步驟與安全原因 %s", async (response, reason) => {
+  const connector = createSkbankConnector(async () => response);
+  await expect(
+    connector.sync({
+      nationalId: "example",
+      alias: "example",
+      password: "example",
+    }),
+  ).rejects.toMatchObject({ message: `新光銀行取得登入設定失敗，${reason}。` });
+});
+
+it.each([
+  [
+    Response.json(
+      { error: { errorMessage: "系統維護中，token=private" } },
+      { status: 503 },
+    ),
+    "銀行回報系統正在維護（HTTP 503）",
+  ],
+  [
+    Response.json({
+      success: false,
+      error: { errorCode: "UNKNOWN", errorMessage: "系統忙碌中，請稍後再試" },
+    }),
+    "銀行回報系統忙碌中",
+  ],
+  [new Response("private-password", { status: 502 }), "銀行回傳 HTTP 502"],
+] as const)(
+  "將來銀行保留銀行狀態且不外洩原始回應 %s",
+  async (response, reason) => {
+    const client = new NextbankApiClient({ fetcher: async () => response });
+    await expect(client.prepareCaptcha()).rejects.toMatchObject({
+      message: `將來銀行同步失敗，${reason}。`,
+    });
+  },
+);

@@ -179,8 +179,8 @@ test("銀行手動驗證失敗可重試，送出驗證碼後完成同步", async
     preferredWeekday: 1,
     preferredWeekdays: [1],
     lastStatus: "failed",
-    lastError: "將來銀行 API：transport",
-    lastErrorCode: "TEST_TRANSPORT" as string | null,
+    lastError: "將來銀行同步失敗，銀行回報系統正在維護（HTTP 503）。",
+    lastErrorCode: "SYNC_FAILED" as string | null,
     lastRunAt: "2026-09-28T01:05:00Z",
     lastSuccessAt: "2026-09-27T01:05:00Z",
     manualRun: null as Record<string, unknown> | null,
@@ -272,6 +272,16 @@ test("銀行手動驗證失敗可重試，送出驗證碼後完成同步", async
   });
   await page.goto("/#/data-sources");
   await page.getByRole("button", { name: "管理將來銀行", exact: true }).click();
+  const notice = page.getByRole("link", { name: "查看銀行官方公告" });
+  await expect(notice).toHaveAttribute(
+    "href",
+    /^https:\/\/www\.nextbank\.com\.tw\/announcement\//,
+  );
+  await expect(
+    page.getByText(
+      /最近失敗原因：將來銀行同步失敗，銀行回報系統正在維護（HTTP 503）/,
+    ),
+  ).toBeVisible();
   await page.getByRole("button", { name: "改用手動驗證", exact: true }).click();
   await expect(page.getByRole("alert")).toContainText("無法取得驗證碼");
   await expect(page.getByRole("alert")).toContainText(
@@ -283,6 +293,7 @@ test("銀行手動驗證失敗可重試，送出驗證碼後完成同步", async
     page.getByRole("img", { name: "將來銀行圖形驗證碼" }),
   ).toBeVisible();
   const submit = page.getByRole("button", { name: "驗證並同步", exact: true });
+  await expect(notice).toHaveCount(0);
   await expect(submit).toBeDisabled();
   await page.getByRole("textbox", { name: /驗證碼/ }).fill("A1234");
   await submit.click();

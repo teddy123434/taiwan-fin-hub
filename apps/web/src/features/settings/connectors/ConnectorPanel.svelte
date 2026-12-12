@@ -6,6 +6,7 @@
     useQueryClient,
   } from "@tanstack/svelte-query";
   import {
+    ExternalLink,
     KeyRound,
     Mail,
     RefreshCw,
@@ -24,6 +25,7 @@
   import Select from "@/shared/ui/Select.svelte";
   import TimePicker from "@/shared/ui/TimePicker.svelte";
   import {
+    bankNoticePages,
     connectorCatalog,
     type ConnectorCapability,
   } from "@taiwan-fin-hub/shared";
@@ -157,6 +159,7 @@
     ),
   );
   const syncBusy = $derived(Boolean(job?.running && job.phase !== "stalled"));
+  const noticeUrl = $derived(bankNoticePages[connectorId]);
   const hasUnsavedDraftOrVerification = $derived(
     fields.some(
       (field) =>
@@ -1179,6 +1182,19 @@
   }
 </script>
 
+{#snippet bankNotice()}
+  {#if noticeUrl && !demoMode && (error || job?.lastStatus === "failed" || job?.lastStatus === "needs_user_action") && !bankCaptchaImage && !syncBusy && !sync.isPending && !prepareCaptchaBank.isPending && !verifyCaptchaBank.isPending && !interruptedSync && bankOperation !== "success"}
+    <a
+      href={noticeUrl}
+      target="_blank"
+      rel="noopener noreferrer"
+      class="mt-2 inline-flex items-center gap-1 text-sm text-steel underline underline-offset-4"
+    >
+      查看銀行官方公告 <ExternalLink class="size-3.5" />
+    </a>
+  {/if}
+{/snippet}
+
 {#snippet verificationHeader(
   channel: "email" | "sms",
   title: string,
@@ -1603,6 +1619,7 @@
                 ? "無法連線到銀行，請稍後再試。"
                 : job.lastError}
             </p>{/if}{/if}
+        {@render bankNotice()}
       </section>
     {/if}
     <CaptchaBankConnectionHelp
@@ -1799,7 +1816,8 @@
           : job?.lastError?.trim()
             ? `上次同步：${job.lastError}`
             : "上次同步失敗，但未取得錯誤原因。"}
-      </p>{/if}
+      </p>
+    {/if}
     {#if interruptedSync}<p
         class="mt-2 text-sm text-muted-foreground"
         role="status"
@@ -1809,6 +1827,9 @@
           : "仍無法確認同步結果，請稍後重新整理頁面查看。"}
       </p>{/if}
   </div>
+  {#if connectorId !== "nextbank"}
+    {@render bankNotice()}
+  {/if}
   {#if fields.length > 0}
     <section class="mt-4 overflow-hidden rounded-xl border border-border">
       <div
