@@ -53,11 +53,11 @@
   />
 {/snippet}
 
-<section class="min-w-0">
-  <div class="flex items-start justify-between gap-3">
-    <div class="min-w-0">
+<section class="@container min-w-0">
+  <div class="flex flex-wrap items-center justify-between gap-1">
+    <div>
       <h3
-        class={`text-base font-semibold ${flow === "income" ? "text-moss" : "text-coral"}`}
+        class={`font-semibold ${flow === "income" ? "text-moss" : "text-coral"}`}
       >
         {title}
       </h3>
@@ -86,7 +86,7 @@
       </p>
     {:else}
       <div
-        class="grid min-w-0 gap-4 sm:grid-cols-[150px_minmax(0,1fr)] sm:items-center"
+        class="grid min-w-0 gap-4 @min-[400px]:grid-cols-[150px_minmax(0,1fr)] @min-[400px]:items-center"
       >
         <div class="relative mx-auto size-36">
           <ChartContainer config={chartConfig} class="size-36 min-h-36">
