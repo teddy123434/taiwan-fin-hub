@@ -1,5 +1,6 @@
 <script lang="ts">
   import {
+    type CashFlowInclusion,
     buildActivityItems,
     invoiceRuleSummary,
     STALE_CARD_AUTHORIZATION_MAX_DAYS,
@@ -38,6 +39,7 @@
     type ActivitySearchPage,
   } from "@/data/activity/queries";
   import ActivityMonthPicker from "./components/ActivityMonthPicker.svelte";
+  import ActivityAmountFilter from "./components/ActivityAmountFilter.svelte";
   import ActivitySearchFilters from "./components/ActivitySearchFilters.svelte";
   import SearchHighlight from "./components/SearchHighlight.svelte";
   import CategoryBadge from "./components/CategoryBadge.svelte";
@@ -126,17 +128,35 @@
   const activityMonthAnchor = new Date(
     `${initialSelectedMonth}-15T12:00:00+08:00`,
   );
-  let selectedMonth = $state(initialSelectedMonth);
-  let activityView = $state<"list" | "analysis">("list");
+  // 只在進入活動頁時套用總覽捷徑，後續由使用者自由切換篩選與檢視。
+  const entry: unknown = window.history.state?.activityEntry;
+  const hasShortcutEntry =
+    entry === "income" || entry === "expense" || entry === "analysis";
+  const rawShortcutMonth: unknown = window.history.state?.activityMonth;
+  const shortcutMonth =
+    hasShortcutEntry &&
+    typeof rawShortcutMonth === "string" &&
+    /^\d{4}-(0[1-9]|1[0-2])$/.test(rawShortcutMonth) &&
+    rawShortcutMonth >= "2000-01" &&
+    rawShortcutMonth <= initialSelectedMonth
+      ? rawShortcutMonth
+      : initialSelectedMonth;
+  let selectedMonth = $state(shortcutMonth);
+  let activityView = $state<"list" | "analysis">(
+    entry === "analysis" ? "analysis" : "list",
+  );
   const bounds = createQuery(() => activityBoundsQuery(() => api));
   const recentRange = monthRangeEndingAt(initialSelectedMonth, 6);
   const firstYear = $derived(
     Math.min(
       Number((bounds.data?.earliestMonth ?? recentRange.from).slice(0, 4)),
+      Number(shortcutMonth.slice(0, 4)),
       Number(initialSelectedMonth.slice(0, 4)),
     ),
   );
-  let trendEnd = $state(initialSelectedMonth);
+  let trendEnd = $state(
+    shortcutMonth < recentRange.from ? shortcutMonth : initialSelectedMonth,
+  );
   const activityRange = $derived(monthRangeEndingAt(trendEnd, 6));
   // 手動配對允許發票日前 14 天至後 45 天的交易，跨月時保留兩端候選，不納入所選月份的統計。
   const matchingEnd = $derived(shiftMonth(activityRange.to, 2));
@@ -160,7 +180,9 @@
     classificationCategoriesQuery(() => api),
   );
   const qc = useQueryClient();
-  let flow = $state<ActivityFlowFilter>("all");
+  let flow = $state<ActivityFlowFilter>(
+    entry === "income" || entry === "expense" ? entry : "all",
+  );
   let excludedOnly = $state(false);
   let source = $state<ActivitySourceFilter>("all");
   let search = $state("");
@@ -171,7 +193,16 @@
   let searchFrom = $state("");
   let searchTo = $state("");
   let searchCategory = $state("");
-  const searching = $derived(Boolean(submittedSearch));
+  let minAmount = $state<number>();
+  let maxAmount = $state<number>();
+  let cashFlowInclusion = $state<CashFlowInclusion>("all");
+  const amountLabel = $derived.by(() => {
+    const min = minAmount?.toLocaleString("zh-TW");
+    const max = maxAmount?.toLocaleString("zh-TW");
+    if (min && max) return min === max ? `$${min}` : `$${min} ～ $${max}`;
+    return min ? `$${min} 以上` : max ? `$${max} 以下` : "";
+  });
+  const searching = $derived(Boolean(submittedSearch || amountLabel));
   const searchDates = $derived.by(() => {
     if (searchTime === "month") {
       const [year, month] = selectedMonth.split("-").map(Number);
@@ -214,6 +245,9 @@
       source,
       flow,
       searchCategory,
+      minAmount,
+      maxAmount,
+      cashFlowInclusion,
     ),
   );
   // Adjacent result pages can share a day and therefore repeat matching context.
@@ -293,6 +327,8 @@
   function restoreMonthly() {
     search = "";
     submittedSearch = "";
+    minAmount = maxAmount = undefined;
+    cashFlowInclusion = "all";
     detailKey = null;
     if (savedMonthly) {
       const saved = savedMonthly;
@@ -311,9 +347,9 @@
       });
     }
   }
-  function submitSearch() {
+  function submitSearch(min?: number, max?: number) {
     const query = search.trim();
-    if (!query) {
+    if (!query && min == null && max == null) {
       clearSearch();
       return;
     }
@@ -323,11 +359,9 @@
         { ...window.history.state, activitySearch: { query } },
         "",
       );
-    } else
-      window.history.replaceState(
-        { ...window.history.state, activitySearch: { query } },
-        "",
-      );
+    }
+    minAmount = min;
+    maxAmount = max;
     submittedSearch = query;
   }
   function clearSearch() {
@@ -341,10 +375,7 @@
   }
   function changeSearch(event: Event) {
     search = (event.currentTarget as HTMLInputElement).value;
-    if (!search.trim()) {
-      clearSearch();
-      return;
-    }
+    if (!search.trim()) submitSearch(minAmount, maxAmount);
   }
   function animateDetailEnter(node: HTMLElement) {
     if (window.matchMedia("(prefers-reduced-motion: reduce)").matches) return;
@@ -419,6 +450,9 @@
           ...window.history.state,
           activitySearch: {
             query: submittedSearch,
+            minAmount,
+            maxAmount,
+            cashFlowInclusion,
             flow,
             source,
             category: searchCategory,
@@ -437,7 +471,7 @@
     const restoreHistory = () => {
       if (window.location.hash !== "#/activity") return;
       const state = window.history.state;
-      if (state?.activitySearch?.query) {
+      if (state?.activitySearch) {
         if (!searching && !savedMonthly) saveMonthly();
         flow = state.activitySearch.flow ?? "all";
         source = state.activitySearch.source ?? "all";
@@ -450,6 +484,9 @@
         searchTime = state.activitySearch.time ?? "all";
         searchFrom = state.activitySearch.from ?? "";
         searchTo = state.activitySearch.to ?? "";
+        minAmount = state.activitySearch.minAmount;
+        maxAmount = state.activitySearch.maxAmount;
+        cashFlowInclusion = state.activitySearch.cashFlowInclusion ?? "all";
         search = state.activitySearch.query;
         submittedSearch = search;
         detailKey = state.activityDetail ?? null;
@@ -474,7 +511,12 @@
     getListElement: () => activityListEl,
   });
   let activityListEl = $state<HTMLElement>();
-  let selectedCategory = $state<ActivityCategoryFilter | null>(null);
+  const expenseCategory: unknown = window.history.state?.expenseCategory;
+  let selectedCategory = $state<ActivityCategoryFilter | null>(
+    entry === "expense" && typeof expenseCategory === "string"
+      ? { flow: "expense", category: expenseCategory }
+      : null,
+  );
   let pending = $state<PendingCategoryUpdate | null>(null);
   let pendingCalculation = $state<PendingCalculationUpdate | null>(null);
   let mappingDialog = $state<{
@@ -1254,42 +1296,46 @@
 {/snippet}
 
 <div class="grid min-w-0 max-w-full grid-cols-1 gap-3 pt-3 md:gap-5 md:pt-2">
-  <form
-    data-block-auto-reload={search.trim() ? "" : undefined}
-    class="flex min-w-0 gap-2"
-    role="search"
-    onsubmit={(event) => {
-      event.preventDefault();
-      submitSearch();
-    }}
-  >
-    <div class="relative min-w-0 flex-1">
-      <Search
-        class="pointer-events-none absolute left-3 top-1/2 z-10 size-4 -translate-y-1/2 text-subtle"
-      />
-      <Input
-        type="search"
-        aria-label="搜尋所有活動"
-        placeholder="搜尋交易、商家或發票品項"
-        class="h-12 pl-10 pr-12 [&::-webkit-search-cancel-button]:appearance-none"
-        value={search}
-        oninput={changeSearch}
-        oncompositionend={changeSearch}
-        maxlength={200}
-      />
-      {#if search}<button
-          type="button"
-          aria-label="清空搜尋，返回月報"
-          class="absolute right-0 top-0 flex size-12 items-center justify-center text-subtle"
-          onclick={clearSearch}><X class="size-5" /></button
-        >{/if}
-    </div>
-    <Button type="submit" class="h-12">搜尋</Button>
-  </form>
+  <div class="flex min-w-0 gap-2">
+    <form
+      id="activity-search"
+      data-block-auto-reload={search.trim() || searching ? "" : undefined}
+      class="min-w-0 flex-1"
+      role="search"
+      onsubmit={(event) => {
+        event.preventDefault();
+        submitSearch(minAmount, maxAmount);
+      }}
+    >
+      <div class="relative min-w-0 flex-1">
+        <Search
+          class="pointer-events-none absolute left-3 top-1/2 z-10 size-4 -translate-y-1/2 text-subtle"
+        />
+        <Input
+          type="search"
+          aria-label="搜尋所有活動"
+          placeholder="搜尋交易、商家或發票品項"
+          class="h-12 pl-10 pr-12 [&::-webkit-search-cancel-button]:appearance-none"
+          value={search}
+          oninput={changeSearch}
+          oncompositionend={changeSearch}
+          maxlength={200}
+        />
+        {#if search || searching}<button
+            type="button"
+            aria-label="清空搜尋，返回月報"
+            class="absolute right-0 top-0 flex size-12 items-center justify-center text-subtle"
+            onclick={clearSearch}><X class="size-5" /></button
+          >{/if}
+      </div>
+    </form>
+    <ActivityAmountFilter {minAmount} {maxAmount} apply={submitSearch} />
+    <Button form="activity-search" type="submit" class="h-12">搜尋</Button>
+  </div>
   {#if searching}
     <section class="grid min-w-0 gap-3" aria-label="活動搜尋">
       <h2 class="break-words text-xl font-semibold">
-        搜尋「{submittedSearch}」
+        {submittedSearch ? `搜尋「${submittedSearch}」` : "搜尋結果"}
       </h2>
       <ActivitySearchFilters
         month={selectedMonth}
@@ -1299,6 +1345,9 @@
         bind:source
         bind:flow
         bind:category={searchCategory}
+        bind:cashFlowInclusion
+        {amountLabel}
+        clearAmount={() => submitSearch()}
         categories={categoryOptions}
       />
       {#if invalidSearchDates}<p role="alert" class="text-sm text-coral">

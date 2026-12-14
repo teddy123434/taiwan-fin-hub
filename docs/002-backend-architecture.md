@@ -318,17 +318,17 @@ Request (/mcp)
 
 查詢工具在 `features/mcp/service.ts` 沿用既有 service 與 `shared/` 計算，不另寫查詢或金額邏輯：
 
-| 工具                       | 沿用的計算                                                                                                                    |
-| -------------------------- | ----------------------------------------------------------------------------------------------------------------------------- |
-| `get_financial_overview`   | `sync/reports` 的 `calculateCurrentFinancialSnapshot`，淨資產公式與總覽頁相同                                                 |
-| `list_accounts`            | `bank` 的 `getBankAccounts` 與 `manual-assets`                                                                                |
-| `list_investment_holdings` | `investments` 的最新持倉，排除來源沒有持倉時寫入的零值佔位列                                                                  |
-| `get_monthly_cash_flow`    | `activity` 的 `getActivityItemsInRange` 與 `shared/activity/flow.ts` 的收支加總；帶 `from`、`to` 時一次讀取整段區間再逐月加總 |
-| `search_activity`          | `activity` 的 `searchActivity`，分頁 cursor 與 `GET /activity/search` 相同；關鍵字可省略（須帶 `from`），分類以顯示名稱篩選   |
-| `get_upcoming_payments`    | `notifications` 的 `loadPaymentReminders`                                                                                     |
-| `get_sync_status`          | `sync/scheduling` 的 `getSyncJobs`，只列已設定的來源                                                                          |
+| 工具                       | 沿用的計算                                                                                                                                                              |
+| -------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `get_financial_overview`   | `sync/reports` 的 `calculateCurrentFinancialSnapshot`，淨資產公式與總覽頁相同                                                                                           |
+| `list_accounts`            | `bank` 的 `getBankAccounts` 與 `manual-assets`                                                                                                                          |
+| `list_investment_holdings` | `investments` 的最新持倉，排除來源沒有持倉時寫入的零值佔位列                                                                                                            |
+| `get_monthly_cash_flow`    | `activity` 的 `getActivityItemsInRange` 與 `shared/activity/flow.ts` 的收支加總；帶 `from`、`to` 時一次讀取整段區間再逐月加總                                           |
+| `search_activity`          | `activity` 的 `searchActivity`，分頁 cursor 與 `GET /activity/search` 相同；關鍵字可省略（須帶 `from`），分類以顯示名稱篩選，配對後依台幣金額與收支統計設定篩選，再分頁 |
+| `get_upcoming_payments`    | `notifications` 的 `loadPaymentReminders`                                                                                                                               |
+| `get_sync_status`          | `sync/scheduling` 的 `getSyncJobs`，只列已設定的來源                                                                                                                    |
 
-- 查詢工具的帳號只留末四碼，不回傳內部 ID、`raw_payload` 與來源設定；`search_activity` 的手動記錄例外附上 `manualTransactionId`，供 AI 助理修改或刪除。`query_api` 與 `call_api` 回傳與網頁版相同的完整回應。
+- 查詢工具的帳號只留末四碼，不回傳內部 ID、`raw_payload` 與來源設定；`search_activity` 例外附上銀行與信用卡交易的 `transactionId` 或手動記錄的 `manualTransactionId`，供 AI 助理修改或刪除。`query_api` 與 `call_api` 回傳與網頁版相同的完整回應。
 - 活動標題與 App 畫面相同，銀行沒有提供摘要時可能是交易附言；帳號遮蔽由各來源在正規化時負責。
 - `get_monthly_cash_flow` 前後各多讀一個月再以活動日期篩選，讓跨月的發票與刷卡配對結果與活動頁一致。
 - 工具錯誤只回通用訊息，細節經 `sanitizeDatabaseError` 處理後寫入 log。讀取失敗不得以空結果代替，避免 AI 誤判為沒有資料。
@@ -616,6 +616,8 @@ Demo 模式（`DEMO_MODE`）不執行背景同步：Cron 不送出 scheduler 訊
 2. 每次 invocation 從尚未完成的固定成員中挑選一個未鎖定、不需使用者處理的工作。同一輪已完成的成員不再執行，新啟用的工作等下一輪。
 3. 結果在釋放 connector lock 前寫入成員，避免重複的 Queue 訊息遺漏結果。停用、改為自訂排程或進入 `needs_user_action` 的非執行中成員會被略過。
 4. 所有成員都有結果或被略過時，以條件式更新取得一次推播發送權並關閉批次，下一輪才能建立。建立新一輪時，清理超過 30 天的已結案批次。
+
+總覽從 `GET /api/sync-reports/latest` 的 `previousMonthNetWorth` 取得台北時間上月最後一筆完整快照的日期與淨資產。只採用所有成員成功、匯率及資產與兩類負債金額齊全、且每個有效信用卡與貸款帳戶皆有餘額快照（`debt_balances_complete_after = 1`；未標記完整性的舊批次為 `NULL`，不採用）的批次，按最後修復或完成時間歸月。沿用 30 天保留期限，無可用快照時回傳 `null`。
 
 手動同步不改寫進行中的批次成員；自訂排程逐工作推播。手動完整同步成功後，可修復最近一筆已結案報告中同一 connector 的 `failed` 或 `needs_user_action` 結果：保留原完成時間、記錄 `recovered_at`，並一次性累加新增筆數、更新報告的 after-snapshot。同步式手動流程在開始前固定可修復的批次，避免改到執行期間才結案的新一輪；集保的部分 scope 同步不修復 `all` 的批次結果。
 
