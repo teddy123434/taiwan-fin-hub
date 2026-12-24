@@ -15,7 +15,7 @@ Connector 採三層 registry，直接提供自家存款帳戶的銀行另有存�
 
 `ConnectorId` 由 `connectorCatalog` 的 key 推得；catalog 每筆 `id` 必須與 key 相同。Config 與 Worker runtime registry 都必須以 `Record<ConnectorId, ...>` 宣告，新增 catalog 項目後，TypeScript 應立即指出尚未補齊的 config 或 runtime。
 
-Catalog 的 `bankCode` 是直接存款銀行代碼的唯一來源：前端資產依銀行分組、API 顯示的銀行名稱、跨來源帳戶比對，以及集保交割帳戶連結直接存款帳戶（`linkCanonicalBankAccountsStatement`）都由此推得；非銀行或尚未接入跨來源存款比對的來源填 `null`。同步通知的來源名稱直接使用 catalog 的 `title`。
+Catalog 的 `bankCode` 是直接存款銀行代碼的唯一來源：前端資產依銀行分組、API 顯示的銀行名稱、跨來源帳戶比對，以及集保交割帳戶連結直接存款帳戶（`linkCanonicalBankAccountsStatement`）都由此推得；非銀行或尚未接入跨來源存款比對的來源填 `null`。同一帳戶預設以直接存款來源為準；只抓餘額、沒有存款交易明細的來源（目前為華南）登記在 `deposit-source-registry.ts` 的 `balanceOnlyBankConnectorIds`，集保有同一帳戶時改以集保為準，否則集保的交易明細會跟著被隱藏。同步通知的來源名稱直接使用 catalog 的 `title`。
 
 宣告 `bankCode` 的來源，存款帳戶 sourceId 必須遵守 `bank:<connectorId>:<帳號或末四碼>:...` 約定：第三段是完整帳號或末四碼（可為 `unknown`），其後可接帳號雜湊、幣別等識別段。`deposit-source-registry.ts` 依此約定取出帳號段，用於推得 `bank_accounts.account_last4` 與顯示「末四碼／末五碼」。既有格式無法遵守時（例如王道多一段帳戶類型），在來源 `protocol.ts` 匯出解析函式並註冊於該 registry 的 `depositAccountOverrides`；第三段不是帳號或末四碼（例如將來銀行使用帳號雜湊）的來源不得宣告 `bankCode`。`features/bank/display.ts` 不逐一判斷來源。
 
@@ -339,6 +339,7 @@ npm run build
 
 - 依序 POST `/ws/bank/loan/ws_loanaccount.ashx` 列出帳戶，再對每筆呼叫 `ws_loaninfo.ashx` 與 `ws_paydetail.ashx`。`ws_loaninfo` 使用 `AcctValue`、`AcctValueFormat`；`ws_paydetail` 的 `LNMAINACNO` 對應 `AcctValue`、`LNALTNO` 對應 `Sub1_Sub2`，其餘參數取自該筆貸款資料。
 - **清單完整性**：回應通過 HTTP、JSON 與 `Header=SUCCESS` 驗證後，處理所有有效的 `SubInfo` 列。有 `RecordCount` 時必須等於末列索引（空清單為 0），不符或有無效列時計為清單錯誤，但仍處理其他有效列。沒有 `RecordCount` 表示完整性未知：不算錯誤，但不得據此停用或刪除舊貸款。
+- **沒有貸款**：清單端點回 `Header=FAIL`、`SubInfo=null`，且 `Message` 去除 HTML 後以「您尚未與本行往來此業務」開頭時，視為沒有貸款；其他 `FAIL` 仍算清單錯誤。
 - **欄位**：`LoanKind` 依房屋貸款、信用貸款與其他映射為 `housing`、`personal`、`other`；`BeginLoanDate` 為 `opened_date`；`LoanBalance` 以負值保存；`Currency` 用於帳戶與快照；`LoanRate` 已是百分點，不再乘除 100。`ws_paydetail.TopInfo` 中明確「應繳金額」標籤後的總計值為 `loan_payment_amount`，無法唯一解析時留空；`HeadInfo` 的 `DataValue3`（計息起日／止日）第二個日期為 `payment_due_date`。「繳息金額」與「現有本金餘額」只保留在 raw。
 - 單筆失敗只略過無法確認的欄位或帳戶，其他貸款、存款與信用卡照常同步；缺值不以 NULL 覆蓋既有的非空欄位。`Currency` 無法解析時幣別留空、不建立本次快照。
 
@@ -481,10 +482,12 @@ Email 驗證與部署環境的同步尚未驗證。網銀的「信任此瀏覽�
 
 ### 華南銀行
 
+- **存款**：只抓餘額，沒有交易明細；集保有同一帳戶（銀行代碼、末四碼與幣別相同）時以集保的餘額與交易為準，集保沒有的帳戶仍顯示華南的餘額。帳務總覽頁首的查詢時間（`YYYYMMDDHHmmss`，14 位數）不可當成帳號；先前誤建的帳戶由 migration `0092` 清除。
 - **信用卡配對**：未出帳與帳單明細皆為 `posted`（未出帳標記 `raw.unbilled: true`），v2 交易由 `sync.ts` 提供 sourceId 的卡號末四碼，透過 `card-unbilled-write.ts` 在結帳後合併進帳單列；跨階段的明細序號或名稱不同不影響合併。未出帳頁抓取或解析未確認完整時（`cardUnbilledComplete: false`）僅寫入帳單、不做跨 ID 合併，避免誤刪既有未出帳列。
 - **帳單應繳**：依序取「累積應繳金額」「本期應繳總額」「本期應繳金額」，值為「-」視為 0；明細表第一列「上期應繳總額」不可當成本期應繳。只有缺少應繳欄位時，才以明細淨消費推算（扣除繳款與退款，最低為 0）。新臺幣正數為消費（存為負數），負數為繳款或退款（存為正數）；未出帳只有退款或繳款時淨額為 0，仍寫入 0 元快照。
 - **交易識別**：sourceId 以金額絕對值組成，沒有序號時，同卡同日等額的消費與退款會撞號：消費沿用原 ID，只有撞號的退款或繳款加上 `:credit`。
 - **無卡**：未出帳回應只含明確無卡提示時，不再查歷史帳單，仍解析已取得的存款。
+- **人機驗證**：銀行自 2026 年 12 月 22 日起，在登入頁以 Cloudflare Turnstile 取代圖形驗證碼，用來防範自動登入。頁面有 Turnstile 且沒有圖形驗證碼時，在填入帳密前以 `HncbHumanVerificationError` 停止並說明原因，不重試，也不嘗試通過或繞過；自動與人工驗證碼流程都適用。設定頁在尚未同步或最近一次同步為 `failed` 時顯示提示，條件與[將來銀行](#將來銀行)相同；確認銀行恢復圖形驗證碼後應移除。既有 session 仍有效時照常同步，失效後就無法再自動登入。以下圖形驗證碼的規則只在銀行恢復時適用。
 - **登入頁載入**：遠端 Browser Run 可能停在 `chromewebdata/` 錯誤頁。修改登入頁載入方式前，先以 CDP 取樣確認實際停滯點；`setRequestInterception`、`setJavaScriptEnabled(false)` 與 `document.write` 移植都已確認不可行。輔助用的 Worker `fetch` 必須設定 `AbortSignal.timeout`。導覽在 Puppeteer timeout 之外另設 6 秒硬逾時。
 - **登入失敗**：表單或驗證碼沒出現時，記錄導覽狀態與失敗請求的網路錯誤，自動同步依共用政策重開，最多三次準備；只有明確的驗證碼錯誤才重試 OCR，結果不明不重送帳密。驗證碼準備限 35 秒、同步限 120 秒，逾時先清理 Browser session（最多另需四秒）再回報；自動同步的 session 閒置期限為 60 秒，人工驗證碼保留 150 秒。
 - 分頁必須常駐 dialog 自動關閉 handler，否則未預期的 `alert` 會凍結頁面；送出登入時另有 handler 記錄訊息供成敗分類。
