@@ -311,7 +311,7 @@ Request (/mcp)
   → 無狀態 MCP handler          # 每個 request 建立新的 McpServer
 ```
 
-- **結構化輸出**：各工具使用 `features/mcp/output.ts` 的 Zod 輸出契約，成功時回傳 `content: []`，資料放入 `structuredContent`，陣列包為 `{ results }`。工具失敗時保留文字錯誤訊息。
+- **結構化輸出**：各工具使用 `features/mcp/output.ts` 的 Zod 輸出契約，成功時將資料放入 `structuredContent`（陣列包為 `{ results }`），並同時在 `content` 回傳序列化後的 JSON 文字以向下相容僅讀取文字的 MCP 用戶端。工具失敗時保留文字錯誤訊息。
 - **寫入一律經過 `/api`**：`features/mcp/api.ts` 以同一個 Worker 內的 `api.fetch` 呼叫，只轉送 Access 身分（`Cf-Access-Jwt-Assertion`、`Cookie`），由 `/api` 的 Access、Demo 唯讀與 Zod 驗證再把關一次。不得在 MCP 另寫繞過 `/api` 的寫入工具。
 - **讀寫分成不同工具**：`query_api` 只送 GET，標示 `readOnlyHint`；`call_api` 只接受 POST、PUT、PATCH、DELETE，標示 `destructiveHint`，讓 AI 助理只在寫入時要求確認。`record_manual_transactions` 呼叫 `POST /manual-transactions` 並以 Zod safeExtend 將每筆交易的 externalId 設為必填，只新增或更新記錄，因此標示 `destructiveHint: false`。`sync_sources` 逐一呼叫各來源不帶 body 的 `/connectors/<id>/sync`，交由 Queue 背景執行。
 - **端點說明**：`list_api_endpoints` 由 `api.routes` 產生清單，支援以 resource、method 和路徑或說明關鍵字 query 篩選，說明文字維護在 `features/mcp/api.ts` 的 `ENDPOINT_NOTES`。新增或修改 API 時同步更新，缺少說明時 `tests/features/mcp/api-tool.test.ts` 會失敗。
@@ -487,8 +487,8 @@ ATM 提款因此不會和之後的現金支出重複計算：現金轉入與銀�
 ### 銀行交易分類與配對
 
 - `bank_transaction_results` 保存每筆可見交易的最終分類、規則來源、退款、過期授權與收支排除結果，分類名稱由分類表取得。`bank_transaction_matches` 保存互轉、年費沖銷、退款、同日抵銷及卡費的交易或帳單依據。單邊辨識沒有對手時只保存結果。原始偏好、手動分類與 AI 判斷仍是重建依據，發票配對仍在組裝活動時處理。
-- Migration 0090 首次標記全量重建。來源表觸發器在同一交易更新 `bank_result_state`。交易、分類覆寫、AI 判斷與計算偏好由最早異動日往後重算，涵蓋跨日卡費、相關帳期與未入帳授權，載入區間外的原始消費等配對候選。規則、帳戶、扣款設定或帳單異動時全量重算。純備註不影響判斷。
-- 非 Demo 的成功 API 寫入在回應後透過 `waitUntil` 背景檢查待算版號，Queue 消費結束後也會檢查。預設排程批次進行中時略過，由結案統一重算一次，期間的讀取改用即時計算。Cron 負責補算。重算沿用銀行查詢的判斷順序，任何必要輸入載入失敗都不發布。D1 batch 只在來源版號仍相符時一併更新結果、關聯與發布版號，保留未改變的結果。調整配對或分類演算法時須在同版 migration 將 `revision` 加一並設 `dirty_from = ''`，使既有結果失效。
+- Migration 0090 首次標記全量重建。來源表觸發器在同一交易更新 `bank_result_state`。交易異動由最早異動日往後重算，涵蓋跨日卡費、相關帳期與未入帳授權。單筆分類覆寫、AI 判斷與計算偏好只在 `bank_result_dirty_days` 記錄交易日，重算其前後的跨日卡費、相關帳期與之後 90 天內的退款。兩類範圍同時待算時合併後一起重算與發布，並載入範圍外的原始消費等配對候選。規則、帳戶、扣款設定或帳單異動，或找不到異動的交易時，全量重算。純備註不影響判斷。
+- 非 Demo 的成功 API 寫入在回應後透過 `waitUntil` 背景檢查待算版號，等待 3 秒後版號未再變動才重算，連續寫入因此只由最後一次重算。Queue 消費結束後也會檢查，AI 掃描已排入下一則訊息時略過，等完成或暫停後再重算。預設排程批次進行中時略過，由結案統一重算一次，期間的讀取改用即時計算。Cron 負責補算。重算沿用銀行查詢的判斷順序，任何必要輸入載入失敗都不發布。D1 batch 只在來源版號仍相符時一併更新結果、關聯與發布版號，保留未改變的結果。調整配對或分類演算法時須在同版 migration 將 `revision` 加一並設 `dirty_from = ''`，使既有結果失效。
 
 ### 定期支出辨識與追蹤設定
 
