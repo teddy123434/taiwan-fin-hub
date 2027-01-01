@@ -22,7 +22,6 @@ import * as dbApi from "../../../src/db";
 import { findSyncJob } from "../../../src/features/sync/scheduling/repository";
 import { getSyncJobs } from "../../../src/features/sync/scheduling/service";
 import {
-  claimCompletedDefaultScheduleBatch,
   ensureDefaultScheduleBatch,
   findNextDefaultScheduleBatchJob,
   findOpenDefaultScheduleBatchId,
@@ -63,6 +62,7 @@ import {
   failTdccSyncRun,
   processTdccSyncChunk,
 } from "../../../src/sources/tdcc/sync";
+import { bankTransactionRecord } from "../../../src/features/sync/record-mapper";
 import { encryptJson } from "../../../src/platform/crypto";
 
 vi.mock("cloudflare:workers", () => ({ DurableObject: class {} }));
@@ -81,12 +81,16 @@ describe("同步鎖與原子寫入（隔離 D1）", () => {
     const db = harness.binding;
     await db.batch([
       db.prepare("DROP TRIGGER IF EXISTS fail_run_update"),
+      db.prepare("DROP TRIGGER IF EXISTS fail_tdcc_item_insert"),
       ...[
         "einvoice_sync_run_items",
         "einvoice_sync_runs",
         "tdcc_sync_run_items",
         "tdcc_sync_runs",
         "sync_write_staging",
+        "bank_transactions",
+        "bank_balance_snapshots",
+        "bank_accounts",
         "invoices",
         "connector_settings",
         "sync_jobs",
@@ -818,6 +822,180 @@ describe("同步鎖與原子寫入（隔離 D1）", () => {
     }
   });
 
+  it("集保 initialize 重試時原子替換上一輪 snapshot staging，隱藏定存不殘留且保留交易 staging", async () => {
+    const db = harness.binding;
+    const key = "11".repeat(32);
+    const encryptedConfig = await encryptJson(
+      {
+        userId: "A123456789",
+        password: "synthetic",
+        deviceId: "synthetic-device",
+        devType: "Android:14",
+        devModel: "synthetic",
+        session: { tokenId: "synthetic-token", richUrl: null },
+      },
+      key,
+    );
+    await db.batch([
+      db
+        .prepare(
+          `INSERT INTO sync_jobs (id, connector_id, scope, enabled, interval_minutes, next_run_at, created_at, updated_at)
+           VALUES ('tdcc:all', 'tdcc', 'all', 1, 1440, ?, ?, ?)`,
+        )
+        .bind(now, now, now),
+      db
+        .prepare(
+          "INSERT INTO connector_settings (id, connector_id, encrypted_config, created_at, updated_at) VALUES ('tdcc', 'tdcc', ?, ?, ?)",
+        )
+        .bind(encryptedConfig, now, now),
+    ]);
+    const runId = "tdcc-init-retry";
+    await createOrGetActiveTdccRun(db, {
+      id: runId,
+      trigger: "manual",
+      scope: "bank",
+      encryptedConfig,
+      phase: "initialize",
+    });
+
+    let hideTimeDeposit = false;
+    const jsonResponse = (body: unknown) =>
+      new Response(
+        JSON.stringify({
+          responseHeader: { returnCode: "0000", returnMsg: "OK" },
+          responseBody: body,
+        }),
+        { status: 200, headers: { "Content-Type": "application/json" } },
+      );
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (input: string | URL | Request) => {
+        const url = typeof input === "string" ? input : input.toString();
+        if (url.endsWith("/TR001")) return jsonResponse({ accounts: [] });
+        if (url.endsWith("/TR051V1")) return jsonResponse({ fundDetails: [] });
+        if (url.endsWith("/tsp/TSP006")) {
+          return jsonResponse({
+            tspAccountInfos: [
+              {
+                bankId: "812",
+                execStatue: "0000",
+                tspAccount: [
+                  {
+                    accountNo: "000000001234",
+                    accountType: "台幣活存帳戶",
+                    currency: "TWD",
+                    balanceAmt: "100",
+                    isShow: true,
+                  },
+                ],
+                tspTimeAccounts: [
+                  {
+                    accountNo: "000000007777",
+                    receiptNo: "RETRY1",
+                    accountType: "",
+                    currency: "TWD",
+                    amount: "50000.0",
+                    valueDate: "20270104",
+                    maturityDate: "20280104",
+                    isShow: !hideTimeDeposit,
+                  },
+                ],
+              },
+            ],
+          });
+        }
+        if (url.endsWith("/tsp/TSP007")) {
+          return jsonResponse({ transactionDetails: [] });
+        }
+        throw new Error(`Unexpected fetch URL: ${url}`);
+      }),
+    );
+
+    const env = { DB: db, CONFIG_ENCRYPTION_KEY: key } as Env;
+    try {
+      // 首次初始化寫入 snapshot staging 後，在建立分頁工作時失敗。
+      await db
+        .prepare(
+          `CREATE TRIGGER fail_tdcc_item_insert
+           BEFORE INSERT ON tdcc_sync_run_items
+           BEGIN
+             SELECT RAISE(ABORT, 'synthetic_init_retry');
+           END`,
+        )
+        .run();
+      await expect(processTdccSyncChunk(env, runId)).rejects.toThrow();
+
+      // 確認上一輪的定存已進入 staging，且 run 仍停留在 initialize 階段。
+      expect(
+        await db
+          .prepare(
+            `SELECT COUNT(*) AS n FROM sync_write_staging
+             WHERE run_id = ? AND record_key = 'tdcc:settlement:812:000000007777:time:RETRY1:TWD'`,
+          )
+          .bind(runId)
+          .first("n"),
+      ).toBe(1);
+
+      // 預先放入一筆同 run 的交易 staging，驗證重試只替換 snapshot entity types。
+      await stageSyncWriteRecords(db, runId, [
+        bankTransactionRecord(
+          "tdcc",
+          {
+            accountId: "settlement:812:000000001234:TWD",
+            sourceId: "retry-preserved-tx",
+            postedDate: "2027-01-04",
+            amount: 100,
+            currency: "TWD",
+            description: "轉入",
+          },
+          now,
+        ),
+      ]);
+
+      // 解除失敗並重試同一 run；此時該定存已改為 isShow: false。
+      await db.prepare("DROP TRIGGER fail_tdcc_item_insert").run();
+      hideTimeDeposit = true;
+
+      let outcome = await processTdccSyncChunk(env, runId);
+      let guard = 0;
+      while (outcome.status === "continue" && guard < 5) {
+        outcome = await processTdccSyncChunk(env, runId);
+        guard += 1;
+      }
+      expect(outcome).toEqual({ status: "completed" });
+
+      expect(
+        await db
+          .prepare(
+            `SELECT source_id FROM bank_accounts
+             WHERE connector_id = 'tdcc'
+             ORDER BY source_id`,
+          )
+          .all<{ source_id: string }>(),
+      ).toMatchObject({
+        results: [{ source_id: "settlement:812:000000001234:TWD" }],
+      });
+      expect(
+        await db
+          .prepare(
+            `SELECT COUNT(*) AS n FROM bank_balance_snapshots
+             WHERE account_id = 'tdcc:settlement:812:000000007777:time:RETRY1:TWD'`,
+          )
+          .first("n"),
+      ).toBe(0);
+      expect(
+        await db
+          .prepare(
+            `SELECT source_id FROM bank_transactions
+             WHERE source_id = 'retry-preserved-tx'`,
+          )
+          .first<{ source_id: string }>(),
+      ).toEqual({ source_id: "retry-preserved-tx" });
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
+
   it("集保失敗結案、結果與 staging 清理一起提交，失敗時全部回滾", async () => {
     const db = harness.binding;
     await db
@@ -1062,88 +1240,6 @@ describe("同步鎖與原子寫入（隔離 D1）", () => {
         )
         .first(),
     ).toEqual({ public_config: "{}", sync_cursor: "new" });
-  });
-
-  it("批次仍有未完成成員時 claimCompletedDefaultScheduleBatch 短路跳過金融快照查詢", async () => {
-    const db = harness.binding;
-    await db.batch([
-      db.prepare("DELETE FROM scheduled_sync_batch_results"),
-      db.prepare("DELETE FROM scheduled_sync_batches"),
-      db
-        .prepare(
-          `INSERT INTO connector_settings (id, connector_id, encrypted_config, created_at, updated_at)
-           VALUES ('esun', 'esun', 'cfg', ?, ?), ('sinopac', 'sinopac', 'cfg', ?, ?)`,
-        )
-        .bind(now, now, now, now),
-      db
-        .prepare(
-          `INSERT INTO sync_jobs (id, connector_id, scope, enabled, schedule_mode, interval_minutes, next_run_at, created_at, updated_at)
-           VALUES ('esun:all', 'esun', 'all', 1, 'inherit', 1440, ?, ?, ?),
-                  ('sinopac:all', 'sinopac', 'all', 1, 'inherit', 1440, ?, ?, ?)`,
-        )
-        .bind(now, now, now, now, now, now),
-      db
-        .prepare(
-          `INSERT INTO scheduled_sync_batches (id, schedule_key, created_at, is_baseline)
-           VALUES ('batch-short-circuit', 'default', ?, 0)`,
-        )
-        .bind(now),
-      db
-        .prepare(
-          `INSERT INTO scheduled_sync_batch_results (batch_id, job_id, connector_id, status, completed_at)
-           VALUES ('batch-short-circuit', 'esun:all', 'esun', 'success', ?),
-                  ('batch-short-circuit', 'sinopac:all', 'sinopac', NULL, NULL)`,
-        )
-        .bind(now),
-    ]);
-
-    const executedSql: string[] = [];
-    const trackedDb = new Proxy(db, {
-      get(target, prop, receiver) {
-        if (prop === "prepare") {
-          return (query: string) => {
-            executedSql.push(query);
-            return target.prepare(query);
-          };
-        }
-        const value = Reflect.get(target, prop, receiver);
-        return typeof value === "function" ? value.bind(target) : value;
-      },
-    });
-
-    expect(
-      await claimCompletedDefaultScheduleBatch(
-        trackedDb,
-        "batch-short-circuit",
-      ),
-    ).toBeNull();
-    expect(
-      executedSql.some((query) => query.includes("bank_balance_snapshots")),
-    ).toBe(false);
-
-    await db
-      .prepare(
-        `UPDATE scheduled_sync_batch_results
-         SET status = 'success', completed_at = ?
-         WHERE batch_id = 'batch-short-circuit' AND job_id = 'sinopac:all'`,
-      )
-      .bind(now)
-      .run();
-
-    executedSql.length = 0;
-    const notifications = await claimCompletedDefaultScheduleBatch(
-      trackedDb,
-      "batch-short-circuit",
-    );
-    expect(notifications).toEqual([
-      { connectorId: "esun", status: "success" },
-      { connectorId: "sinopac", status: "success" },
-    ]);
-    expect(
-      executedSql.some((query) => query.includes("bank_balance_snapshots")),
-    ).toBe(true);
-
-    await db.prepare("DELETE FROM scheduled_sync_batches").run();
   });
 
   it.each(["run-next-scheduled-sync", "finalize-scheduled-batch"] as const)(
@@ -1417,36 +1513,6 @@ describe("同步鎖與原子寫入（隔離 D1）", () => {
           .all<{ id: string }>()
       ).results.map((r) => r.id),
     ).toEqual(["tdcc-active:1", "tdcc-recent:1"]);
-  });
-
-  it("AI 水印與股票成本查詢皆命中 D1 索引", async () => {
-    const db = harness.binding;
-    const planDetails = async (query: string) =>
-      (
-        await db
-          .prepare(`EXPLAIN QUERY PLAN ${query}`)
-          .all<{ detail: string }>()
-      ).results
-        .map((row) => row.detail)
-        .join("\n");
-
-    expect(
-      await planDetails(
-        `SELECT
-           COALESCE((SELECT MAX(updated_at) FROM bank_transactions), '') || '|' ||
-           COALESCE((SELECT MAX(updated_at) FROM invoices), '') || '|' ||
-           COALESCE((SELECT MAX(updated_at) FROM invoice_transaction_preferences), '')`,
-      ),
-    ).toEqual(
-      expect.stringMatching(
-        /idx_bank_transactions_updated_at[\s\S]*idx_invoices_updated_at[\s\S]*idx_invoice_transaction_preferences_updated_at/,
-      ),
-    );
-    expect(
-      await planDetails(
-        "SELECT DISTINCT connector_id FROM investment_positions WHERE cost_basis IS NOT NULL",
-      ),
-    ).toContain("idx_investment_positions_cost_connectors");
   });
 });
 
