@@ -29,7 +29,7 @@ Catalog 的 `bankCode` 是直接存款銀行代碼的唯一來源：前端資產
 
 | Mode                      | 適用情境                                                 | 現有範例                                                 |
 | ------------------------- | -------------------------------------------------------- | -------------------------------------------------------- |
-| `api_credentials`         | 帳密或 API Key 呼叫外部 API，可自行更新 token            | 電子發票、中信、新光、聯邦 New New Bank、Binance、MAX    |
+| `api_credentials`         | 帳密或 API Key 呼叫外部 API，可自行更新 token            | 電子發票、中信、聯邦 New New Bank、Binance、MAX          |
 | `api_captcha_session`     | App API 登入含 CAPTCHA，challenge 僅短暫加密保存         | 王道、兆豐銀行、華南銀行                                 |
 | `api_device_otp`          | API 登入，首次裝置需要 OTP                               | 集保 e 存摺                                              |
 | `browser_per_sync`        | 每次同步都以 Browser 擷取，可還原來源允許的認證狀態      | 國泰世華、永豐金證券                                     |
@@ -254,7 +254,7 @@ npm run build
 
 銀行未提供幣別的帳戶，集保回傳 `currency: "NAN"`。不可推定為臺幣：餘額為 0 時以 `inactive_at` 停用、不顯示，仍照常寫入餘額快照；餘額不為 0 時照常顯示，之後有餘額也會自動恢復。既有帳戶由 migration `0095` 停用。
 
-`tsp/TSP006` 回傳的 `tspTimeAccounts` 會同步為 `accountType: "time_deposit"` 的銀行帳戶與餘額快照（過濾 `isShow === false`，餘額取 `amount` 並以十進位整數精確加總後截斷，金額為空、純空白或無效時保留帳戶但不寫入該次快照；`valueDate`／`maturityDate` 轉為 `YYYY-MM-DD` 寫入 `openedDate`／`maturityDate`），不排入 `TSP007` 交易明細查詢。`sourceId` 有 `receiptNo` 時為 `settlement:<bankId>:<accountNo>:time:<receiptNo>:<currency>`；無 `receiptNo` 時一律為 `settlement:<bankId>:<accountNo>:time:<openedDate>:<maturityDate>:<currency>`（日期缺席以 `-` 佔位，不含 `amount` 與序號），同一組起息日與到期日仍有多筆可見定存時加總為單一帳戶並將原始明細保存在 `raw.items`，避免單筆隱藏或消失時因重新分配序號而交換身分。當本次 `TSP006` 回應完整（`_returnCode` 為 `"0000"` 或缺席且具 `tspAccountInfos` 陣列）時，除 `execStatue` 不為 `"0000"` 的失敗銀行外，先前啟用但這次缺席（含銀行省略 `tspTimeAccounts` 或離開清單）或改為 `isShow: false` 的 TDCC 定存會設為 `inactive_at` 並補寫零餘額快照，避免殘留於列表與淨值；初始化重試時也會原子替換該 run 的 snapshot staging（保留交易階段資料），避免上一輪未 promote 的隱藏定存殘留。跨來源連結（`linkCanonicalBankAccountsStatement`）不將定存與非定存帳戶跨類型連結，定存候選除排除已停用（`inactive_at IS NOT NULL`）的直接帳戶外，起息日與到期日皆相符的同張到期存單仍維持連結並優先配對。
+`tsp/TSP006` 回傳的 `tspTimeAccounts` 會同步為 `accountType: "time_deposit"` 的銀行帳戶與餘額快照（過濾 `isShow === false`，以及沒有定存的銀行回傳的 `accountNo`、`receiptNo`、`amount` 皆空的佔位資料；餘額取 `amount` 並以十進位整數精確加總後截斷，金額為空、純空白或無效時保留帳戶但不寫入該次快照；`valueDate`／`maturityDate` 轉為 `YYYY-MM-DD` 寫入 `openedDate`／`maturityDate`），不排入 `TSP007` 交易明細查詢。`sourceId` 有 `receiptNo` 時為 `settlement:<bankId>:<accountNo>:time:<receiptNo>:<currency>`；無 `receiptNo` 時一律為 `settlement:<bankId>:<accountNo>:time:<openedDate>:<maturityDate>:<currency>`（日期缺席以 `-` 佔位，不含 `amount` 與序號），同一組起息日與到期日仍有多筆可見定存時加總為單一帳戶並將原始明細保存在 `raw.items`，避免單筆隱藏或消失時因重新分配序號而交換身分。當本次 `TSP006` 回應完整（`_returnCode` 為 `"0000"` 或缺席且具 `tspAccountInfos` 陣列）時，除 `execStatue` 不為 `"0000"` 的失敗銀行外，先前啟用但這次缺席（含銀行省略 `tspTimeAccounts` 或離開清單）或改為 `isShow: false` 的 TDCC 定存會設為 `inactive_at` 並補寫零餘額快照，避免殘留於列表與淨值；初始化重試時也會原子替換該 run 的 snapshot staging（保留交易階段資料），避免上一輪未 promote 的隱藏定存殘留。跨來源連結（`linkCanonicalBankAccountsStatement`）不將定存與非定存帳戶跨類型連結，定存候選除排除已停用（`inactive_at IS NOT NULL`）的直接帳戶外，起息日與到期日皆相符的同張到期存單仍維持連結並優先配對。
 
 ### 玉山銀行
 
@@ -469,6 +469,8 @@ Richart 帳戶是否出現在同一份存款清單、人工驗證流程與部署
 Email 驗證與部署環境的同步尚未驗證。網銀的「信任此瀏覽器」流程無法以直接 HTTP 或 Browser Run 載入登入表單，目前未採用。
 
 ### 新光銀行
+
+新光銀行已於 2027-01-01 併入台新銀行，網銀與 App 停止服務。來源列於 catalog 的 `retiredConnectors`，排程由 migration 0097 關閉，手動同步一律拒絕；catalog 項目、銀行代碼 `103` 與既有資料保留，歷史紀錄才能正常顯示。轉入台新的帳戶會換新帳號，與保留的新光帳戶是不同的 sourceId，目前尚未自動銜接，存款可能重複計算。以下是停止服務前的行為。
 
 行動銀行請求失敗時顯示操作步驟與可確認的原因，例如連線逾時、HTTP 狀態或銀行明確回報維護。查詢遭拒只附符合格式的 MB 代碼，不向使用者轉送原始回應。
 
